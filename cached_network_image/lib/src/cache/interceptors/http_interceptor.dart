@@ -117,8 +117,13 @@ class HttpErrorHandler {
   /// the onResponse interceptors, and a new failure comes back to onError
   /// with [retryCount] one higher. Progress events restart from zero.
   ///
-  /// The returned future completes when the retried attempt settles: after
-  /// its response is processed, or before its error reaches onError.
+  /// The returned future completes when the retried attempt settles: once
+  /// its response passes the onResponse interceptors, or before its error
+  /// reaches onError.
+  ///
+  /// The request is not sent if the download's listener has canceled or the
+  /// cache manager was disposed since the download started; the original
+  /// error is passed to the caller instead.
   Future<void> retry([HttpRequestData? request]) =>
       _onRetry(request ?? this.request);
 }

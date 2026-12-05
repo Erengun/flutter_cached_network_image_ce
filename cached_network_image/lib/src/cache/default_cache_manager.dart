@@ -126,6 +126,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   final SharedHttpClient _httpClient;
 
+  /// Incremented by [dispose]; downloads started before it stop retrying.
+  int _disposeCount = 0;
+
   /// Provider for the base cache directory.
   final CacheDirectoryProvider _cacheDirectoryProvider;
 
@@ -333,8 +336,18 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     Map<String, String>? headers,
     bool withProgress = false,
   }) {
-    final controller = StreamController<FileResponse>();
-    _pushFileToStream(controller, url, key ?? url, headers, withProgress);
+    var listenerCanceled = false;
+    final controller = StreamController<FileResponse>(
+      onCancel: () => listenerCanceled = true,
+    );
+    _pushFileToStream(
+      controller,
+      url,
+      key ?? url,
+      headers,
+      withProgress,
+      () => listenerCanceled,
+    );
     return controller.stream;
   }
 
@@ -344,6 +357,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String key,
     Map<String, String>? headers,
     bool withProgress,
+    bool Function() listenerCanceled,
   ) async {
     await _ensureInitialized();
 
@@ -387,8 +401,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         }
       }
       try {
-        await for (final response
-            in _downloadFile(url, key, headers, withProgress)) {
+        await for (final response in _downloadFile(
+            url, key, headers, withProgress, listenerCanceled)) {
           if (response is DownloadProgress && withProgress) {
             controller.add(response);
           }
@@ -422,7 +436,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String key,
     Map<String, String>? headers,
     bool withProgress,
+    bool Function() listenerCanceled,
   ) async* {
+    final disposeCount = _disposeCount;
     cacheLogger.log(
       'CacheManager: Downloading $url',
       CacheManagerLogLevel.verbose,
@@ -464,6 +480,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           _httpInterceptors,
           HttpResponseData(response: response, originalUrl: url),
         );
+        // A retry settles once its response arrives, so a slow body does not
+        // hold up other retries.
+        retryDone?.complete();
         if (!identical(processedRes.response, response)) {
           await _cancelResponseStream(response);
           rawResponse = null;
@@ -489,7 +508,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         }
         // Free the client lease now; onError may wait out a retry backoff.
         clientResponse?.release();
-        if (retryDone != null) {
+        if (retryDone != null && !retryDone.isCompleted) {
           // Settle before onError runs, so an interceptor that waits on this
           // attempt can free its slot before it retries again.
           retryDone.complete();
@@ -510,6 +529,11 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
             yield* _processResponse(url, key, withProgress, response);
             return;
           case HttpErrorRetry(request: final retried, :final done):
+            if (listenerCanceled() || disposeCount != _disposeCount) {
+              // Nobody wants this download any more: fail instead.
+              done.complete();
+              Error.throwWithStackTrace(e, st);
+            }
             request = retried;
             nextRetryDone = done;
             retryCount++;
@@ -1116,6 +1140,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   @override
   Future<void> dispose() async {
+    _disposeCount++;
     _cleanup.capacityCleanupEnabled = false;
     _cleanup.beginDispose();
     _cleanup.cancelCapacityRetry();

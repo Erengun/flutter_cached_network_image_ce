@@ -327,7 +327,9 @@ final manager = DefaultCacheManager(
 ```
 
 `maxConcurrentRetries` keeps an image-heavy list from retrying every failed image at once when the
-network comes back. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
+network comes back. A retry holds its slot until its response arrives or it fails. A download stops
+retrying once its stream is canceled (for example, the image scrolled away) or the cache manager is
+disposed. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
 without retrying until that time has passed or a download of it succeeds. Pass `retryIf` to choose
 which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 

@@ -408,6 +408,111 @@ void main() {
       expect(await info.file.readAsBytes(), _pngBytes);
     });
 
+    test('retry() settles when the response arrives, before the body ends',
+        () async {
+      final body = StreamController<List<int>>();
+      final retrySent = Completer<void>();
+      var sends = 0;
+      final mockClient = http_testing.MockClient.streaming((_, __) async {
+        sends++;
+        if (sends == 1) throw http.ClientException('offline');
+        retrySent.complete();
+        return http.StreamedResponse(body.stream, 200);
+      });
+
+      final interceptor = _RetryingErrorInterceptor(maxRetries: 1);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      final file = firstFileInfo(
+        manager.getFileStream('https://example.com/retry-slot.png'),
+      );
+      var delivered = false;
+      unawaited(file.then((_) => delivered = true));
+      await retrySent.future;
+      await interceptor.lastRetry!.timeout(const Duration(seconds: 5));
+      expect(delivered, isFalse); // the body has not been sent yet
+
+      body
+        ..add(_pngBytes)
+        ..close();
+      expect(await (await file).file.readAsBytes(), _pngBytes);
+    });
+
+    test('does not resend once the listener has canceled', () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((_) async {
+        sends++;
+        throw http.ClientException('offline');
+      });
+
+      late StreamSubscription<FileResponse> subscription;
+      final interceptor = _DelayedRetryInterceptor(
+        beforeRetry: () => subscription.cancel(),
+      );
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      subscription = manager
+          .getFileStream('https://example.com/retry-canceled.png')
+          .listen((_) {}, onError: (_) {});
+      await interceptor.retrySettled.future.timeout(const Duration(seconds: 5));
+
+      expect(sends, 1);
+    });
+
+    test('does not resend after the manager is disposed', () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((_) async {
+        sends++;
+        throw http.ClientException('offline');
+      });
+
+      late DefaultCacheManager manager;
+      final interceptor = _DelayedRetryInterceptor(
+        beforeRetry: () => manager.dispose(),
+      );
+      manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+
+      await expectLater(
+        manager
+            .getFileStream('https://example.com/retry-disposed.png')
+            .toList(),
+        throwsA(isA<http.ClientException>()),
+      );
+      expect(sends, 1);
+    });
+
+    test('downloads started after dispose can still retry', () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((_) async {
+        sends++;
+        if (sends == 1) throw http.ClientException('offline');
+        return http.Response.bytes(_pngBytes, 200);
+      });
+
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [_RetryingErrorInterceptor(maxRetries: 1)],
+      );
+      await manager.dispose();
+      addTearDown(manager.dispose);
+
+      await firstFileInfo(
+        manager.getFileStream('https://example.com/retry-after-dispose.png'),
+      );
+      expect(sends, 2);
+    });
+
     test('failed retries re-enter onError with an increasing retryCount',
         () async {
       var sends = 0;
@@ -604,5 +709,26 @@ class _RetryingErrorInterceptor extends HttpInterceptor {
     final request = handler.request;
     if (headers != null) request.headers.addAll(headers!);
     lastRetry = handler.retry(request).then((_) => events.add('retry settled'));
+  }
+}
+
+/// Retries the first failure after running [beforeRetry].
+class _DelayedRetryInterceptor extends HttpInterceptor {
+  _DelayedRetryInterceptor({required this.beforeRetry});
+
+  final Future<void> Function() beforeRetry;
+  final retrySettled = Completer<void>();
+
+  @override
+  void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
+    if (handler.retryCount > 0) {
+      handler.next(error, stackTrace);
+      return;
+    }
+    unawaited(() async {
+      await beforeRetry();
+      await handler.retry();
+      retrySettled.complete();
+    }());
   }
 }

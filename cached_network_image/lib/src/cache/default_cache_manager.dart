@@ -150,6 +150,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   String? _cacheDir;
   int _metadataPathRevision = 0;
 
+  /// Memo of [_cachedBytes], cleared whenever metadata is written.
+  int? _cachedBytesTotal;
+
   final CleanupCoordinator _cleanup = CleanupCoordinator(
     servedEntryGracePeriod: _kServedEntryGracePeriod,
     servedEntryPruneThreshold: _kServedEntryPruneThreshold,
@@ -247,6 +250,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       _cacheBox = await _hive.openBox<Map>(_kBoxName, path: hivePath);
     }
     _metadataPathRevision++;
+    _cachedBytesTotal = null;
     _cleanup.byteLimitEvictionEnabled = maxCacheSizeInBytes != null;
 
     if (cleanupOnInitialize) {
@@ -579,7 +583,14 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         file = await _deliverUncached(
           sanitizedKey,
           relativePath,
-          tempFile.copy,
+          (deliveryPath) async {
+            try {
+              await tempFile.rename(deliveryPath);
+            } on io.FileSystemException catch (_) {
+              // The no-cache directory may be on another file system.
+              await tempFile.copy(deliveryPath);
+            }
+          },
         );
       } finally {
         try {
@@ -721,7 +732,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     final file = io.File(filePath);
     if (!file.existsSync()) {
       // Metadata exists but file is missing, clean up
-      await _cacheBox!.delete(sanitizedKey);
+      await _deleteMetadata(_cacheBox!, sanitizedKey);
       _metadataPathRevision++;
       return null;
     }
@@ -851,11 +862,28 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     // Hive exposes pending metadata and can restore the previous map on error.
     _metadataPathRevision++;
+    _cachedBytesTotal = null;
     try {
       await box.put(key, metadata.toMap());
     } finally {
       _metadataPathRevision++;
+      _cachedBytesTotal = null;
       releasePreviousPath?.call();
+    }
+  }
+
+  /// Deletes the metadata for [key], keeping [_cachedBytesTotal] current
+  /// without a rescan. Hive hides the entry as soon as the delete starts.
+  Future<void> _deleteMetadata(Box<Map> box, String key) async {
+    final total = _cachedBytesTotal;
+    final length = box.get(key)?['length'] as int? ?? 0;
+    final deletion = box.delete(key);
+    _cachedBytesTotal = total == null ? null : total - length;
+    try {
+      await deletion;
+    } on Object catch (_) {
+      _cachedBytesTotal = null;
+      rethrow;
     }
   }
 
@@ -875,24 +903,37 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   /// Deletes the file and metadata stored for [sanitizedKey]. Callers must
   /// hold the store lease for the key.
+  ///
+  /// Leaves the entry alone while a concurrent store holds its path: that
+  /// store replaces the entry itself.
   Future<void> _deleteEntry(String sanitizedKey) async {
     final box = _cacheBox!;
     final raw = box.get(sanitizedKey);
     if (raw == null) return;
     final metadata = CacheEntryMetadata.fromMap(raw);
-    final file = io.File(_cacheFilePath(metadata.relativePath));
-    if (await file.exists()) {
-      await file.delete();
+    final releasePathDeletion =
+        _cleanup.beginPathDeletion(metadata.relativePath);
+    if (releasePathDeletion == null) return;
+    try {
+      final file = io.File(_cacheFilePath(metadata.relativePath));
+      if (await file.exists()) {
+        await file.delete();
+      }
+      await _deleteMetadata(box, sanitizedKey);
+      _metadataPathRevision++;
+    } finally {
+      releasePathDeletion();
     }
-    await box.delete(sanitizedKey);
-    _metadataPathRevision++;
   }
 
   static int _noCacheSequence = 0;
 
+  /// When [_noCachePath] last pruned the no-cache directory.
+  DateTime? _lastNoCachePrune;
+
   /// Directory outside the cache for files delivered but not cached,
-  /// namespaced by this manager's cache directory. Full sweeps delete its
-  /// stale files and [emptyCache] clears it.
+  /// namespaced by this manager's cache directory. Full sweeps and
+  /// [_noCachePath] delete its stale files and [emptyCache] clears it.
   io.Directory get _noCacheDirectory => io.Directory(path.join(
         io.Directory.systemTemp.path,
         _kNoCacheDirName,
@@ -902,8 +943,18 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// Creates the no-cache directory and returns a unique path in it for a
   /// file that is delivered to the caller but not cached. The extension of
   /// [fileName] is kept so the delivered file can still be resized.
+  ///
+  /// At most once per [_kOrphanFileGracePeriod], first deletes stale files
+  /// there, so repeated deliveries within a session do not pile up.
   Future<String> _noCachePath(String fileName) async {
     final directory = await _noCacheDirectory.create(recursive: true);
+    final now = clock.now();
+    final lastPrune = _lastNoCachePrune;
+    if (lastPrune == null ||
+        now.difference(lastPrune) >= _kOrphanFileGracePeriod) {
+      _lastNoCachePrune = now;
+      await _deleteNoCacheFiles(olderThan: now);
+    }
     return path.join(
       directory.path,
       '${path.basenameWithoutExtension(fileName)}'
@@ -915,7 +966,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// Delivers an entry larger than [maxCacheSizeInBytes] without caching it.
   ///
   /// [write] creates the file at a [_noCachePath]. Any entry already cached
-  /// for [sanitizedKey] is removed, so the oversized response replaces it.
+  /// for [sanitizedKey] is removed, so the oversized response replaces it,
+  /// unless a concurrent store is replacing it (see [_deleteEntry]).
   Future<File> _deliverUncached(
     String sanitizedKey,
     String fileName,
@@ -958,7 +1010,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
     }
 
+    _cachedBytesTotal = null;
     await _cacheBox!.clear();
+    _cachedBytesTotal = null;
     _metadataPathRevision++;
     await _deleteNoCacheFiles();
   }
@@ -1063,6 +1117,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     _cacheBox = null;
     _cacheDir = null;
+    _cachedBytesTotal = null;
     _initCompleter = null;
     _cleanup.reset();
   }
@@ -1099,7 +1154,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   void _scheduleCapacityCleanup() {
     if (_cleanup.capacityCleanupEnabled && _isOverCount()) {
       unawaited(_scheduleCleanup(capacity: true));
-    } else if (_isOverByteLimit()) {
+    } else if (_cleanup.byteLimitEvictionEnabled && _isOverByteLimit()) {
       unawaited(_scheduleByteLimitEviction());
     }
   }
@@ -1111,7 +1166,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           ? _scheduleCleanup(capacity: true)
           : _scheduleByteLimitEviction();
 
+  /// Does nothing once [dispose] has started.
   Future<void> _scheduleByteLimitEviction() {
+    if (!_cleanup.byteLimitEvictionEnabled) return Future<void>.value();
     return _cleanup.schedule(
       _evictOverByteLimit,
       _isOverByteLimit,
@@ -1151,11 +1208,10 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   int _cachedBytes() {
     final box = _cacheBox;
     if (box == null || !box.isOpen) return 0;
-    var total = 0;
-    for (final raw in box.values) {
-      total += raw['length'] as int? ?? 0;
-    }
-    return total;
+    return _cachedBytesTotal ??= box.values.fold<int>(
+      0,
+      (total, raw) => total + (raw['length'] as int? ?? 0),
+    );
   }
 
   /// Evicts entries in strategy order until the cache fits the byte limit.
@@ -1250,7 +1306,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       if (await file.exists()) {
         await file.delete();
       }
-      await box.delete(entry.key);
+      await _deleteMetadata(box, entry.key);
       _metadataPathRevision++;
       return CacheEvictionResult.removed;
     } finally {

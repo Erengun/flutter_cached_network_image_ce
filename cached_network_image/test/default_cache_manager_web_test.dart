@@ -59,6 +59,7 @@ final class _WebTestDataBox extends Fake implements LazyBox<List<int>> {
   final entries = <dynamic, List<int>>{};
   Future<void> Function()? beforeReadReturns;
   Future<void> Function(List<int>)? beforeWrite;
+  Future<void> Function(dynamic)? beforeDelete;
 
   @override
   Future<List<int>?> get(dynamic key, {List<int>? defaultValue}) async {
@@ -75,6 +76,7 @@ final class _WebTestDataBox extends Fake implements LazyBox<List<int>> {
 
   @override
   Future<void> delete(dynamic key) async {
+    await beforeDelete?.call(key);
     entries.remove(key);
   }
 
@@ -1418,6 +1420,47 @@ void main() {
       expect(await manager.getFileFromCache('b'), isNotNull);
       expect(await manager.getFileFromCache('c'), isNotNull);
       expect(await manager.getCacheSize(), lessThanOrEqualTo(100));
+    });
+
+    test('a store finishing after dispose starts no byte pass', () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'a') return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+
+      var sortedAfterDispose = false;
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 31));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await deleteStarted.future;
+
+        strategy.onSort = () => sortedAfterDispose = true;
+        final disposing = manager.dispose();
+        await manager.putFile('https://example.com/c', bytes(40), key: 'c');
+        releaseDelete.complete();
+        await disposing;
+      });
+
+      expect(sortedAfterDispose, isFalse);
     });
 
     test('byte eviction does not enforce the count cap', () async {

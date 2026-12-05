@@ -115,6 +115,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   LazyBox<List<int>>? _dataBox;
   final _storedVersions = Expando<Object>();
 
+  /// Memo of [_cachedBytes], cleared whenever metadata is written.
+  int? _cachedBytesTotal;
+
   /// Guards [_doInit] so concurrent callers share one init future.
   Completer<void>? _initCompleter;
 
@@ -160,6 +163,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       _metaBox = await _hive.openBox<Map>(_kMetaBoxName);
       _dataBox = await _hive.openLazyBox<List<int>>(_kDataBoxName);
     }
+    _cachedBytesTotal = null;
     _cleanup.byteLimitEvictionEnabled = maxCacheSizeInBytes != null;
 
     if (cleanupOnInitialize) {
@@ -383,7 +387,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     if (bytes == null) {
       // The lazy read may have started before a replacement finished.
       if (!dataBox.containsKey(sanitizedKey)) {
-        await metaBox.delete(sanitizedKey);
+        await _deleteMetadata(metaBox, sanitizedKey);
       }
       return null;
     }
@@ -451,10 +455,12 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
       final stored = metadata.toMap()
         ..['touchedAt'] = clock.now().millisecondsSinceEpoch;
+      _cachedBytesTotal = null;
       try {
         await metaBox.put(key, stored);
         await dataBox.put(key, bytes);
       } on Object catch (_) {
+        _cachedBytesTotal = null;
         // A failed overwrite must not pair the new metadata with old bytes.
         for (final box in <BoxBase<dynamic>>[metaBox, dataBox]) {
           try {
@@ -466,6 +472,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
             );
           }
         }
+        _cachedBytesTotal = null;
         if (previousPath is String) {
           _deleteMaterializedFile(key, previousPath);
         }
@@ -508,7 +515,22 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     if (relativePath != null) {
       _deleteMaterializedFile(key, relativePath);
     }
-    await metaBox.delete(key);
+    await _deleteMetadata(metaBox, key);
+  }
+
+  /// Deletes the metadata for [key], keeping [_cachedBytesTotal] current
+  /// without a rescan. Hive hides the entry as soon as the delete starts.
+  Future<void> _deleteMetadata(Box<Map> box, String key) async {
+    final total = _cachedBytesTotal;
+    final length = box.get(key)?['length'] as int? ?? 0;
+    final deletion = box.delete(key);
+    _cachedBytesTotal = total == null ? null : total - length;
+    try {
+      await deletion;
+    } on Object catch (_) {
+      _cachedBytesTotal = null;
+      rethrow;
+    }
   }
 
   void _deleteMaterializedFile(String key, String relativePath) {
@@ -540,7 +562,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         );
       }
     }
+    _cachedBytesTotal = null;
     await _metaBox!.clear();
+    _cachedBytesTotal = null;
     await _dataBox!.clear();
   }
 
@@ -599,6 +623,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     _metaBox = null;
     _dataBox = null;
+    _cachedBytesTotal = null;
     _initCompleter = null;
     _cleanup.reset();
   }
@@ -635,7 +660,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   void _scheduleCapacityCleanup() {
     if (_cleanup.capacityCleanupEnabled && _isOverCount()) {
       unawaited(_scheduleCleanup(capacity: true));
-    } else if (_isOverByteLimit()) {
+    } else if (_cleanup.byteLimitEvictionEnabled && _isOverByteLimit()) {
       unawaited(_scheduleByteLimitEviction());
     }
   }
@@ -647,7 +672,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           ? _scheduleCleanup(capacity: true)
           : _scheduleByteLimitEviction();
 
+  /// Does nothing once [dispose] has started.
   Future<void> _scheduleByteLimitEviction() {
+    if (!_cleanup.byteLimitEvictionEnabled) return Future<void>.value();
     return _cleanup.schedule(
       _evictOverByteLimit,
       _isOverByteLimit,
@@ -687,11 +714,10 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   int _cachedBytes() {
     final box = _metaBox;
     if (box == null || !box.isOpen) return 0;
-    var total = 0;
-    for (final raw in box.values) {
-      total += raw['length'] as int? ?? 0;
-    }
-    return total;
+    return _cachedBytesTotal ??= box.values.fold<int>(
+      0,
+      (total, raw) => total + (raw['length'] as int? ?? 0),
+    );
   }
 
   /// Evicts entries in strategy order until the cache fits the byte limit.

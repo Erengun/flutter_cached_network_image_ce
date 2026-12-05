@@ -555,6 +555,35 @@ void main() {
       expect(await fresh.exists(), isTrue);
     });
 
+    _testWithIsolatedTemp(
+        'deliveries prune old oversized files at most every five minutes',
+        (_) async {
+      final dir = _temporaryDirectory('oversized_prune_');
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 10,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(manager.dispose);
+      var now = DateTime.now();
+
+      await withClock(Clock(() => now), () async {
+        final old =
+            await manager.putFile('https://example.com/old', _bytes(20));
+        io.File(old.path).setLastModifiedSync(
+          DateTime.now().subtract(const Duration(minutes: 10)),
+        );
+        await manager.putFile('https://example.com/soon', _bytes(20));
+        expect(await old.exists(), isTrue);
+
+        now = now.add(const Duration(minutes: 5));
+        final later =
+            await manager.putFile('https://example.com/later', _bytes(20));
+        expect(await old.exists(), isFalse);
+        expect(await later.exists(), isTrue);
+      });
+    });
+
     _testWithIsolatedTemp('emptyCache deletes oversized deliveries',
         (temp) async {
       final dir = _temporaryDirectory('oversized_empty_');

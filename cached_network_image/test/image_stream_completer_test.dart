@@ -691,6 +691,55 @@ void main() {
     expect(refreshedCodec.numDisposals, 1);
   });
 
+  testWidgets('An animated codec ignores the timing of a replayed frame',
+      (WidgetTester tester) async {
+    final codecStream = StreamController<Codec>();
+    final staticCodec = MockCodec()..frameCount = 1;
+    final gifCodec = MockCodec()
+      ..frameCount = 2
+      ..repetitionCount = -1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    final emittedImages = <ImageInfo>[];
+    final streamListener = ImageStreamListener(
+      (ImageInfo image, bool synchronousCall) => emittedImages.add(image),
+    );
+    final handle = imageStream.keepAlive();
+
+    // A retained single frame lasting three seconds is replayed through the
+    // app-frame path.
+    imageStream.addListener(streamListener);
+    codecStream.add(staticCodec);
+    await tester.idle();
+    imageStream.removeListener(streamListener);
+    staticCodec.completeNextFrame(
+      FakeFrameInfo(const Duration(seconds: 3), image20x10),
+    );
+    await tester.idle();
+    imageStream.addListener(streamListener);
+    await tester.idle();
+    await tester.pump();
+    expect(emittedImages, hasLength(1));
+
+    // The replacement animation starts on the next frame, not after the
+    // replayed frame's three seconds.
+    codecStream.add(gifCodec);
+    await tester.idle();
+    final gifFrame =
+        FakeFrameInfo(const Duration(milliseconds: 200), image50x50);
+    gifCodec.completeNextFrame(gifFrame);
+    await tester.idle();
+    await tester.pump();
+    expect(emittedImages, hasLength(2));
+    expect(emittedImages.last.image.isCloneOf(gifFrame.image), true);
+
+    imageStream.removeListener(streamListener);
+    handle.dispose();
+  });
+
   testWidgets('A retained single frame ignores the previous codec timing',
       (WidgetTester tester) async {
     final codecStream = StreamController<Codec>();

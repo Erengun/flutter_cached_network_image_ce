@@ -203,7 +203,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         // A replayed single frame has nothing further to decode, whatever the
         // codec's repetition count. No later frame will switch to a buffered
         // codec either, so a timer left set here would hold back replacements.
+        // Its timing has no cycle to continue, so a replacement animation
+        // starts fresh instead of waiting out this frame's duration.
         _timer = null;
+        _frameDuration = null;
+        _shownTimestamp = null;
       } else {
         final completedCycles = _framesEmitted ~/ _codec!.frameCount;
         if (_codec!.repetitionCount == -1 ||

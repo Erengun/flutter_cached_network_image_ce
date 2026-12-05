@@ -1463,6 +1463,95 @@ void main() {
       expect(sortedAfterDispose, isFalse);
     });
 
+    test('a byte pass queued before dispose does not restart after it',
+        () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'a') return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+
+      var sortedAfterDispose = false;
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 31));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await deleteStarted.future;
+        // Queues another byte pass behind the one in flight.
+        await manager.putFile('https://example.com/c', bytes(40), key: 'c');
+
+        strategy.onSort = () => sortedAfterDispose = true;
+        final disposing = manager.dispose();
+        releaseDelete.complete();
+        await disposing;
+      });
+
+      expect(sortedAfterDispose, isFalse);
+    });
+
+    test('an initialization finishing during dispose keeps byte passes off',
+        () async {
+      final hive = _WebTestHive()..init(hiveTempDir.path);
+      final writer = DefaultCacheManager(
+        hiveInstance: hive,
+        cleanupOnInitialize: false,
+      );
+      await writer.putFile('https://example.com/a', bytes(60), key: 'a');
+      await writer.dispose();
+
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      hive.data.beforeDelete = (key) async {
+        if (key != 'a') return;
+        deleteStarted.complete();
+        await releaseDelete.future;
+      };
+      var sorts = 0;
+      final strategy = _HookedLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        hiveInstance: hive,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        await manager.dispose();
+        await hive.close();
+      });
+
+      strategy.onSort = () => sorts++;
+      unawaited(manager.getFileFromCache('missing'));
+      final disposing = manager.dispose();
+      // The initialization sweep evicts a; stores made meanwhile are not its
+      // candidates, so it ends over the limit.
+      await deleteStarted.future;
+      strategy.onSort = () => sorts++;
+      for (final key in ['b', 'c']) {
+        await manager.putFile('https://example.com/$key', bytes(30), key: key);
+      }
+      releaseDelete.complete();
+      await disposing;
+
+      expect(sorts, 1);
+    });
+
     test('byte eviction does not enforce the count cap', () async {
       final t0 = DateTime.utc(2026, 1, 1);
       final manager = DefaultCacheManager(

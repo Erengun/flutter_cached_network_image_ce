@@ -234,13 +234,22 @@ final class _BlockAfterWriteFile extends fs
 /// Counts copies and can make [rename] fail, as across file systems.
 final class _MoveTrackingFile extends fs
     .ForwardingFileSystemEntity<fs.File, io.File> with fs.ForwardingFile {
-  _MoveTrackingFile(this.delegate, {required this.failRename, this.onCopy});
+  _MoveTrackingFile(
+    this.delegate, {
+    required this.failRename,
+    this.onCopy,
+    this.lastWrittenAt,
+  });
 
   @override
   final io.File delegate;
 
   final bool failRename;
   final void Function()? onCopy;
+
+  /// Backdates the file before it is moved or copied, as a download whose
+  /// stream stalled after its last write would leave it.
+  final DateTime? lastWrittenAt;
 
   @override
   fs.FileSystem get fileSystem => const LocalFileSystem();
@@ -257,6 +266,7 @@ final class _MoveTrackingFile extends fs
 
   @override
   Future<fs.File> rename(String newPath) {
+    if (lastWrittenAt case final at?) delegate.setLastModifiedSync(at);
     if (failRename) {
       throw io.FileSystemException('Cross-device link', newPath);
     }
@@ -265,6 +275,7 @@ final class _MoveTrackingFile extends fs
 
   @override
   Future<fs.File> copy(String newPath) {
+    if (lastWrittenAt case final at?) delegate.setLastModifiedSync(at);
     onCopy?.call();
     return super.copy(newPath);
   }
@@ -3757,6 +3768,115 @@ void main() {
       expect(strategy.calls, 1);
     });
 
+    test('a byte pass queued before dispose does not restart after it',
+        () async {
+      final dir = tempDir('byte_limit_dispose_queued_');
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      final t0 = DateTime.utc(2026, 1, 1);
+      final blockedPath = (await withClock(
+        Clock.fixed(t0),
+        () => manager.putFile('https://example.com/a.bin', List.filled(40, 0),
+            key: 'a', fileExtension: 'bin'),
+      ))
+          .path;
+
+      await io.IOOverrides.runZoned(
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(seconds: 31))),
+          () async {
+            final storeB = manager.putFile(
+                'https://example.com/b.bin', List.filled(40, 0),
+                key: 'b', fileExtension: 'bin');
+            await deleteStarted.future;
+            await storeB;
+            // Queues another byte pass behind the one in flight.
+            await manager.putFile(
+                'https://example.com/c.bin', List.filled(40, 0),
+                key: 'c', fileExtension: 'bin');
+            expect(strategy.calls, 1);
+
+            final disposing = manager.dispose();
+            releaseDelete.complete();
+            await disposing;
+          },
+        ),
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(strategy.calls, 1);
+    });
+
+    test('an initialization finishing during dispose keeps byte passes off',
+        () async {
+      final dir = tempDir('byte_limit_dispose_init_');
+      final writer = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      final blockedPath = (await writer.putFile(
+              'https://example.com/a.bin', List.filled(60, 0),
+              key: 'a', fileExtension: 'bin'))
+          .path;
+      await writer.dispose();
+
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+
+      await io.IOOverrides.runZoned(
+        () async {
+          unawaited(manager.getFileFromCache('missing'));
+          final disposing = manager.dispose();
+          // The initialization sweep evicts a; stores made meanwhile are not
+          // its candidates, so it ends over the limit.
+          await deleteStarted.future;
+          for (final key in ['b', 'c']) {
+            await manager.putFile(
+                'https://example.com/$key.bin', List.filled(30, 0),
+                key: key, fileExtension: 'bin');
+          }
+          releaseDelete.complete();
+          await disposing;
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != blockedPath) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      expect(strategy.calls, 1);
+    });
+
     test('byte eviction stops when a concurrent removal reaches the limit',
         () async {
       final dir = tempDir('byte_limit_live_');
@@ -3912,6 +4032,7 @@ void main() {
         'an oversized putFile keeps metadata a concurrent store of another '
         'extension wrote', () async {
       final dir = tempDir('oversized_vs_ext_');
+      final pngWritten = Completer<void>();
       final manager = DefaultCacheManager(
         cacheDirectoryProvider: () async => dir,
         cleanupOnInitialize: false,
@@ -3936,7 +4057,10 @@ void main() {
           await deleteStarted.future;
           // Waits on the old path's deletion before replacing the metadata.
           final normal = manager.putFile(url, [2], fileExtension: 'png');
-          await pumpEventQueue();
+          await pngWritten.future;
+          // No I/O runs between the write and that wait, so one event-loop
+          // turn lets the store reach it.
+          await Future<void>.delayed(Duration.zero);
           releaseDelete.complete();
           await normal;
           final delivered = await oversized;
@@ -3948,6 +4072,10 @@ void main() {
         },
         createFile: (filePath) {
           final file = Zone.root.run(() => io.File(filePath));
+          if (filePath.endsWith('.png') && !pngWritten.isCompleted) {
+            return _BlockAfterWriteFile(
+                file, pngWritten, Completer()..complete());
+          }
           if (filePath != oldPath || deleteStarted.isCompleted) return file;
           return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
         },
@@ -3959,7 +4087,10 @@ void main() {
     });
   });
   group('DefaultCacheManager oversized downloads', () {
-    Future<(FileInfo, int)> download({required bool failRename}) async {
+    Future<(FileInfo, int)> download({
+      required bool failRename,
+      DateTime? lastWrittenAt,
+    }) async {
       final dir = io.Directory.systemTemp.createTempSync('oversized_move_');
       addTearDown(() {
         try {
@@ -3989,6 +4120,7 @@ void main() {
             file,
             failRename: failRename,
             onCopy: () => copies++,
+            lastWrittenAt: lastWrittenAt,
           );
         },
       );
@@ -4000,6 +4132,8 @@ void main() {
       expect(
           dir.listSync(recursive: true).where((e) => e.path.endsWith('.tmp')),
           isEmpty);
+      // A full sweep prunes no-cache files by modification time.
+      if (lastWrittenAt != null) await manager.debugRunCleanup();
       return (info, copies);
     }
 
@@ -4015,6 +4149,25 @@ void main() {
 
       expect(await info.file.readAsBytes(), List.filled(20, 7));
       expect(copies, 1);
+    });
+
+    test('a moved file is not pruned for a stale last write', () async {
+      final (info, _) = await download(
+        failRename: false,
+        lastWrittenAt: DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+
+      expect(await info.file.exists(), isTrue);
+    });
+
+    test('a copied file is not pruned for a stale last write', () async {
+      final (info, copies) = await download(
+        failRename: true,
+        lastWrittenAt: DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+
+      expect(copies, 1);
+      expect(await info.file.exists(), isTrue);
     });
   });
 }

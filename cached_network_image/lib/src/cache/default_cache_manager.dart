@@ -590,6 +590,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
               // The no-cache directory may be on another file system.
               await tempFile.copy(deliveryPath);
             }
+            // A move, and a copy on some platforms, keep the last write
+            // time, but pruning must age the delivery from now.
+            await io.File(deliveryPath).setLastModified(clock.now());
           },
         );
       } finally {
@@ -1079,7 +1082,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   @override
   Future<void> dispose() async {
     _cleanup.capacityCleanupEnabled = false;
-    _cleanup.byteLimitEvictionEnabled = false;
+    _cleanup.beginDispose();
     _cleanup.cancelCapacityRetry();
     final inFlightInit = _initCompleter;
     if (inFlightInit != null) {
@@ -1219,6 +1222,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// Unlike [_cleanupOldFiles], this skips the expiry and orphan sweep and
   /// does not enforce [maxNrOfCacheObjects].
   Future<void> _evictOverByteLimit() async {
+    // A pass queued behind another may start after dispose has begun.
+    if (!_cleanup.byteLimitEvictionEnabled) return;
     try {
       _cleanup.pruneRecentlyServed(clock.now());
       await _cleanup.evictOverCapacity(

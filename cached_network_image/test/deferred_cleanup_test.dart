@@ -518,6 +518,24 @@ void main() {
       expect(retried, 0);
     });
 
+    test('byte-limit eviction stays off from beginDispose until reset', () {
+      final coordinator = CleanupCoordinator(
+        servedEntryGracePeriod: const Duration(milliseconds: 20),
+        servedEntryPruneThreshold: 64,
+      )..byteLimitEvictionEnabled = true;
+      addTearDown(coordinator.reset);
+
+      coordinator.beginDispose();
+      expect(coordinator.byteLimitEvictionEnabled, isFalse);
+      // A cold initialization finishing during dispose enables it again.
+      coordinator.byteLimitEvictionEnabled = true;
+      expect(coordinator.byteLimitEvictionEnabled, isFalse);
+
+      coordinator.reset();
+      coordinator.byteLimitEvictionEnabled = true;
+      expect(coordinator.byteLimitEvictionEnabled, isTrue);
+    });
+
     test('exclusive stores wait for a pending store on the same key', () async {
       final coordinator = CleanupCoordinator(
         servedEntryGracePeriod: const Duration(seconds: 30),

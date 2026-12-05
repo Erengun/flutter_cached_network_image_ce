@@ -592,7 +592,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   @override
   Future<void> dispose() async {
     _cleanup.capacityCleanupEnabled = false;
-    _cleanup.byteLimitEvictionEnabled = false;
+    _cleanup.beginDispose();
     _cleanup.cancelCapacityRetry();
     final inFlightInit = _initCompleter;
     if (inFlightInit != null) {
@@ -725,6 +725,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// Unlike [_cleanupOldEntries], this skips the expiry sweep and does not
   /// enforce [maxNrOfCacheObjects].
   Future<void> _evictOverByteLimit() async {
+    // A pass queued behind another may start after dispose has begun.
+    if (!_cleanup.byteLimitEvictionEnabled) return;
     try {
       _cleanup.pruneRecentlyServed(clock.now());
       await _cleanup.evictOverCapacity(

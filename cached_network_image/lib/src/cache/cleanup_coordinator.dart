@@ -29,7 +29,21 @@ final class CleanupCoordinator {
   bool _capacityCleanupPending = false;
 
   bool capacityCleanupEnabled = false;
-  bool byteLimitEvictionEnabled = false;
+  bool _byteLimitEvictionEnabled = false;
+  bool _disposing = false;
+
+  /// Stays false from [beginDispose] until [reset], whatever is assigned.
+  bool get byteLimitEvictionEnabled => _byteLimitEvictionEnabled && !_disposing;
+
+  set byteLimitEvictionEnabled(bool enabled) {
+    _byteLimitEvictionEnabled = enabled;
+  }
+
+  /// Turns byte-limit eviction off until [reset], so an initialization that
+  /// finishes while the manager is disposed cannot turn it back on.
+  void beginDispose() {
+    _disposing = true;
+  }
 
   Future<void>? get cleanupFuture => _cleanupFuture;
 
@@ -255,6 +269,7 @@ final class CleanupCoordinator {
   void reset() {
     capacityCleanupEnabled = false;
     byteLimitEvictionEnabled = false;
+    _disposing = false;
     _capacityCleanupPending = false;
     _cleanupFuture = null;
     _fullSweepInFlight = false;

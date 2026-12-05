@@ -115,6 +115,34 @@ void main() {
       expect(present, hasLength(1));
     });
 
+    test('a protected entry is evicted by the scheduled retry', () async {
+      final dir = _temporaryDirectory('byte_limit_auto_retry_');
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', _bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 29, milliseconds: 990));
+        await manager.putFile('https://example.com/b', _bytes(40), key: 'b');
+        await _waitForEviction();
+
+        // getCacheSize does not extend protection, unlike getFileFromCache.
+        expect(await manager.getCacheSize(), 80);
+
+        now = t0.add(const Duration(seconds: 31));
+        expect(await _pollCacheSize(manager.getCacheSize, 50), 40);
+      });
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
+    });
+
     test('startup sweep enforces the byte limit', () async {
       final dir = _temporaryDirectory('byte_limit_startup_');
       final t0 = DateTime.utc(2026, 1, 1);
@@ -139,12 +167,13 @@ void main() {
       );
       addTearDown(reader.dispose);
 
+      // The startup sweep started by this first call inherits the clock.
       await withClock(
         Clock.fixed(t0.add(const Duration(hours: 1))),
-        reader.debugRunCleanup,
+        reader.getCacheSize,
       );
 
-      expect(await reader.getCacheSize(), lessThanOrEqualTo(100));
+      expect(await _pollCacheSize(reader.getCacheSize, 100), 80);
     });
 
     test('entries without length count as zero bytes', () async {
@@ -457,7 +486,50 @@ void main() {
 
       final file = await manager.putFile('https://example.com/dir', _bytes(20));
 
-      expect(file.parent.path, _noCacheDirectory(temp).path);
+      expect(file.parent.parent.path, _noCacheDirectory(temp).path);
+    });
+
+    _testWithIsolatedTemp('oversized deliveries keep the image extension',
+        (_) async {
+      final dir = _temporaryDirectory('oversized_extension_');
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 10,
+      );
+      addTearDown(manager.dispose);
+
+      final file = await manager.putFile(
+        'https://example.com/image.png',
+        _bytes(20),
+        fileExtension: 'png',
+      );
+
+      expect(file.path, endsWith('.png'));
+    });
+
+    _testWithIsolatedTemp(
+        'emptyCache keeps oversized deliveries of other caches', (_) async {
+      final mine = DefaultCacheManager(
+        cacheDirectoryProvider: () async =>
+            _temporaryDirectory('oversized_owner_mine_'),
+        maxCacheSizeInBytes: 10,
+      );
+      final other = DefaultCacheManager(
+        cacheDirectoryProvider: () async =>
+            _temporaryDirectory('oversized_owner_other_'),
+        maxCacheSizeInBytes: 10,
+      );
+      addTearDown(mine.dispose);
+      addTearDown(other.dispose);
+
+      final mineFile =
+          await mine.putFile('https://example.com/mine', _bytes(20));
+      final otherFile =
+          await other.putFile('https://example.com/other', _bytes(20));
+      await mine.emptyCache();
+
+      expect(await mineFile.exists(), isFalse);
+      expect(await otherFile.exists(), isTrue);
     });
 
     _testWithIsolatedTemp(
@@ -513,9 +585,10 @@ void main() {
         throwsStateError,
       );
 
-      final leftovers = temp
-          .listSync(recursive: true)
-          .where((entity) => entity.path.endsWith('.nocache'));
+      final noCacheDirectory = _noCacheDirectory(temp);
+      final leftovers = noCacheDirectory.existsSync()
+          ? noCacheDirectory.listSync(recursive: true).whereType<io.File>()
+          : const <io.File>[];
       expect(leftovers, isEmpty);
     });
 
@@ -548,6 +621,20 @@ void _deleteQuietly(String filePath) {
 
 Future<void> _waitForEviction() =>
     Future<void>.delayed(const Duration(milliseconds: 20));
+
+/// Polls [getCacheSize] until it is at most [limit], for up to 2 s, and
+/// returns the last size read.
+Future<int> _pollCacheSize(
+  Future<int> Function() getCacheSize,
+  int limit,
+) async {
+  var size = await getCacheSize();
+  for (var i = 0; i < 100 && size > limit; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    size = await getCacheSize();
+  }
+  return size;
+}
 
 final class _CountingLruCleanupStrategy extends CleanupStrategy {
   int calls = 0;

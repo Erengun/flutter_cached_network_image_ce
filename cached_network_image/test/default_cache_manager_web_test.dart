@@ -1362,6 +1362,20 @@ void main() {
     Future<void> waitForEviction() =>
         Future<void>.delayed(const Duration(milliseconds: 20));
 
+    /// Polls [getCacheSize] until it is at most [limit], for up to 2 s, and
+    /// returns the last size read.
+    Future<int> pollCacheSize(
+      Future<int> Function() getCacheSize,
+      int limit,
+    ) async {
+      var size = await getCacheSize();
+      for (var i = 0; i < 100 && size > limit; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        size = await getCacheSize();
+      }
+      return size;
+    }
+
     test('defaults to no byte limit', () {
       expect(
         DefaultCacheManager(hiveInstance: testHive).maxCacheSizeInBytes,
@@ -1453,12 +1467,40 @@ void main() {
       );
       addTearDown(reader.dispose);
 
+      // The startup sweep started by this first call inherits the clock.
       await withClock(
         Clock.fixed(t0.add(const Duration(hours: 1))),
-        reader.debugRunCleanup,
+        reader.getCacheSize,
       );
 
-      expect(await reader.getCacheSize(), lessThanOrEqualTo(100));
+      expect(await pollCacheSize(reader.getCacheSize, 100), 80);
+    });
+
+    test('a protected entry is evicted by the scheduled retry', () async {
+      final t0 = DateTime.utc(2026, 1, 1);
+      var now = t0;
+      final manager = DefaultCacheManager(
+        hiveInstance: testHive,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: const LruCleanupStrategy(),
+      );
+      addTearDown(manager.dispose);
+
+      await withClock(Clock(() => now), () async {
+        await manager.putFile('https://example.com/a', bytes(40), key: 'a');
+        now = t0.add(const Duration(seconds: 29, milliseconds: 990));
+        await manager.putFile('https://example.com/b', bytes(40), key: 'b');
+        await waitForEviction();
+
+        // getCacheSize does not extend protection, unlike getFileFromCache.
+        expect(await manager.getCacheSize(), 80);
+
+        now = t0.add(const Duration(seconds: 31));
+        expect(await pollCacheSize(manager.getCacheSize, 50), 40);
+      });
+
+      expect(await manager.getFileFromCache('a'), isNull);
+      expect(await manager.getFileFromCache('b'), isNotNull);
     });
 
     test('a sweep retry under the byte limit does not enforce the count cap',

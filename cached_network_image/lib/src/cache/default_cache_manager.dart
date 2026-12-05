@@ -890,19 +890,25 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   static int _noCacheSequence = 0;
 
-  /// Directory outside the cache for files delivered but not cached. Full
-  /// sweeps delete its stale files and [emptyCache] clears it.
-  static io.Directory get _noCacheDirectory =>
-      io.Directory(path.join(io.Directory.systemTemp.path, _kNoCacheDirName));
+  /// Directory outside the cache for files delivered but not cached,
+  /// namespaced by this manager's cache directory. Full sweeps delete its
+  /// stale files and [emptyCache] clears it.
+  io.Directory get _noCacheDirectory => io.Directory(path.join(
+        io.Directory.systemTemp.path,
+        _kNoCacheDirName,
+        sha256.convert(utf8.encode(_cacheDir!)).toString().substring(0, 16),
+      ));
 
   /// Creates the no-cache directory and returns a unique path in it for a
-  /// file that is delivered to the caller but not cached.
+  /// file that is delivered to the caller but not cached. The extension of
+  /// [fileName] is kept so the delivered file can still be resized.
   Future<String> _noCachePath(String fileName) async {
     final directory = await _noCacheDirectory.create(recursive: true);
     return path.join(
       directory.path,
-      '$fileName.${DateTime.now().microsecondsSinceEpoch}'
-      '.${_noCacheSequence++}.nocache',
+      '${path.basenameWithoutExtension(fileName)}'
+      '_${DateTime.now().microsecondsSinceEpoch}_${_noCacheSequence++}'
+      '${path.extension(fileName)}',
     );
   }
 

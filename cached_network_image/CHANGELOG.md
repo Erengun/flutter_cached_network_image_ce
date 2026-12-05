@@ -1,3 +1,9 @@
+## Unreleased
+
+* **Feature:** Added `RetryInterceptor`, which retries failed downloads with exponential backoff. Options: `maxAttempts`, `retryDelay`, a global `maxConcurrentRetries` limit, `resetAfter` to stop retrying a URL for a while once it has used up its attempts, and `retryIf`. By default it retries network errors, timeouts, and HTTP 408, 429 and 5xx. Downloads whose stream was canceled, or that started before the cache manager was disposed, are not retried. Requested in issue #75.
+* **Feature:** `HttpErrorHandler` now exposes the failed `request`, the `originalUrl` and the `retryCount`, and has `retry()` to send the request again from `onError`.
+* **Fix:** HTTP interceptors' `onError` was only called when sending the request failed. Errors after the response arrived went straight to the caller: invalid status codes (for example 404 or 503), errors while reading the body, and errors while writing the file to the cache. `onError` now receives them, as documented. An interceptor that resolves or retries every error now also handles these. Failures while reading or storing a synthetic response passed to `resolve` still go to the caller.
+
 ## [4.14.0] - 2026-12-05
 
 * **Feature:** Added `DefaultCacheManager.getCacheSize()`, which returns the total size in bytes of the images stored in the cache, or `0` when the cache is empty. Flutter's in-memory `ImageCache` is not counted. On IO the sizes are read from the files on disk, so files the OS has already removed are not counted. On Web it counts only images cached through the cache manager (`ImageRenderMethodForWeb.HttpGet`). Requested in issue #83.

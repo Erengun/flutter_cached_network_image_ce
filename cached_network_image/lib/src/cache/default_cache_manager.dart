@@ -126,6 +126,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   final SharedHttpClient _httpClient;
 
+  /// Incremented by [dispose]; streams started before it stop retrying.
+  int _disposeCount = 0;
+
   /// Provider for the base cache directory.
   final CacheDirectoryProvider _cacheDirectoryProvider;
 
@@ -332,9 +335,34 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String? key,
     Map<String, String>? headers,
     bool withProgress = false,
+  }) =>
+      _getFileStream(url, key ?? url, headers, withProgress);
+
+  /// [getFileStream], where [abandoned] can also stop retries while the
+  /// stream still has a listener.
+  Stream<FileResponse> _getFileStream(
+    String url,
+    String key,
+    Map<String, String>? headers,
+    bool withProgress, {
+    bool Function()? abandoned,
   }) {
-    final controller = StreamController<FileResponse>();
-    _pushFileToStream(controller, url, key ?? url, headers, withProgress);
+    final disposeCount = _disposeCount;
+    var listenerCanceled = false;
+    final controller = StreamController<FileResponse>(
+      onCancel: () => listenerCanceled = true,
+    );
+    _pushFileToStream(
+      controller,
+      url,
+      key,
+      headers,
+      withProgress,
+      () =>
+          !listenerCanceled &&
+          !(abandoned?.call() ?? false) &&
+          disposeCount == _disposeCount,
+    );
     return controller.stream;
   }
 
@@ -344,6 +372,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String key,
     Map<String, String>? headers,
     bool withProgress,
+    bool Function() retryAllowed,
   ) async {
     await _ensureInitialized();
 
@@ -388,7 +417,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
       try {
         await for (final response
-            in _downloadFile(url, key, headers, withProgress)) {
+            in _downloadFile(url, key, headers, withProgress, retryAllowed)) {
           if (response is DownloadProgress && withProgress) {
             controller.add(response);
           }
@@ -422,6 +451,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String key,
     Map<String, String>? headers,
     bool withProgress,
+    bool Function() retryAllowed,
   ) async* {
     cacheLogger.log(
       'CacheManager: Downloading $url',
@@ -440,51 +470,99 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       return;
     }
 
-    final proceed = reqOutcome as HttpRequestProceed;
-    SharedHttpClientResponse? clientResponse;
-    http.StreamedResponse? rawResponse;
-    try {
-      clientResponse = await _httpClient.send(
-        uri: Uri.parse(proceed.data.url),
-        headers: proceed.data.headers,
-        connectionTimeout: connectionParameters?.connectionTimeout,
-      );
-      final response = clientResponse.response;
-      rawResponse = response;
+    var request = (reqOutcome as HttpRequestProceed).data;
+    var retryCount = 0;
+    Completer<void>? nextRetryDone;
+    // Each pass is one attempt; an onError retry() starts the next one.
+    while (true) {
+      // Completed when this attempt settles, if it is a retry.
+      final retryDone = nextRetryDone;
+      nextRetryDone = null;
+      SharedHttpClientResponse? clientResponse;
+      http.StreamedResponse? rawResponse;
+      try {
+        clientResponse = await _httpClient.send(
+          uri: Uri.parse(request.url),
+          headers: request.headers,
+          connectionTimeout: connectionParameters?.connectionTimeout,
+        );
+        final response = clientResponse.response;
+        rawResponse = response;
 
-      // Splice 2: run onResponse chain — interceptors may replace the response
-      final processedRes = await runOnResponseChain(
-        _httpInterceptors,
-        HttpResponseData(response: response, originalUrl: url),
-      );
-      if (!identical(processedRes.response, response)) {
-        await _cancelResponseStream(response);
-        rawResponse = null;
-      }
-      if (processedRes.response.statusCode != 200 &&
-          processedRes.response.statusCode != 202) {
-        // _processResponse owns cancellation for invalid responses.
-        rawResponse = null;
-      }
+        // Splice 2: run onResponse chain — interceptors may replace the response
+        final processedRes = await runOnResponseChain(
+          _httpInterceptors,
+          HttpResponseData(response: response, originalUrl: url),
+        );
+        // A retry settles once its response arrives, so a slow body does not
+        // hold up other retries.
+        retryDone?.complete();
+        if (!identical(processedRes.response, response)) {
+          await _cancelResponseStream(response);
+          rawResponse = null;
+        }
+        if (processedRes.response.statusCode != 200 &&
+            processedRes.response.statusCode != 202) {
+          // _processResponse owns cancellation for invalid responses.
+          rawResponse = null;
+        }
 
-      // _processResponse reads the stream; client must remain open until done
-      yield* _processResponse(url, key, withProgress, processedRes);
-    } catch (e, st) {
-      final response = rawResponse;
-      if (response != null) {
-        await _cancelResponseStream(response);
-      }
-
-      // Splice 3: run onError chain for all errors (network, status, stream)
-      final errorOutcome = await runOnErrorChain(_httpInterceptors, e, st);
-      if (errorOutcome is HttpErrorResolved) {
-        yield* _processResponse(url, key, withProgress, errorOutcome.response);
+        // _processResponse reads the stream; client must remain open until done.
+        // `await for`, unlike `yield*`, throws status and body errors into the
+        // catch below, so they reach onError.
+        await for (final event
+            in _processResponse(url, key, withProgress, processedRes)) {
+          yield event;
+        }
         return;
+      } catch (e, st) {
+        final response = rawResponse;
+        if (response != null) {
+          await _cancelResponseStream(response);
+        }
+        // Free the client lease now; onError may wait out a retry backoff.
+        clientResponse?.release();
+        if (retryDone != null && !retryDone.isCompleted) {
+          // Settle before onError runs, so an interceptor that waits on this
+          // attempt can free its slot before it retries again.
+          retryDone.complete();
+          await retryDone.future;
+        }
+
+        // Splice 3: run onError chain for all errors (network, status, stream)
+        final errorOutcome = await runOnErrorChain(
+          _httpInterceptors,
+          e,
+          st,
+          request: request,
+          originalUrl: url,
+          retryCount: retryCount,
+        );
+        switch (errorOutcome) {
+          case HttpErrorResolved(:final response):
+            yield* _processResponse(url, key, withProgress, response);
+            return;
+          case HttpErrorRetry(
+              request: final retried,
+              :final done,
+              :final error,
+              :final stackTrace
+            ):
+            if (!retryAllowed()) {
+              // Nobody wants this download any more: fail instead.
+              done.complete();
+              Error.throwWithStackTrace(error, stackTrace);
+            }
+            request = retried;
+            nextRetryDone = done;
+            retryCount++;
+          case HttpErrorRethrow(:final error, :final stackTrace):
+            Error.throwWithStackTrace(error, stackTrace);
+        }
+      } finally {
+        clientResponse?.release();
+        if (retryDone != null && !retryDone.isCompleted) retryDone.complete();
       }
-      final rethrow_ = errorOutcome as HttpErrorRethrow;
-      Error.throwWithStackTrace(rethrow_.error, rethrow_.stackTrace);
-    } finally {
-      clientResponse?.release();
     }
   }
 
@@ -1081,6 +1159,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
   @override
   Future<void> dispose() async {
+    _disposeCount++;
     _cleanup.capacityCleanupEnabled = false;
     _cleanup.beginDispose();
     _cleanup.cancelCapacityRetry();
@@ -1427,6 +1506,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     var runningResize = _runningResizes[resizedKey];
     if (runningResize == null) {
+      var abandoned = false;
       runningResize = _fetchedResizedFile(
         url,
         key,
@@ -1435,7 +1515,13 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         withProgress,
         maxWidth: maxWidth,
         maxHeight: maxHeight,
-      ).asBroadcastStream();
+        abandoned: () => abandoned,
+      ).asBroadcastStream(
+        // Without listeners the download and resize still finish and are
+        // cached, but failed attempts are not retried.
+        onListen: (_) => abandoned = false,
+        onCancel: (_) => abandoned = true,
+      );
       _runningResizes[resizedKey] = runningResize;
     }
     try {
@@ -1459,12 +1545,14 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     bool withProgress, {
     int? maxWidth,
     int? maxHeight,
+    required bool Function() abandoned,
   }) async* {
-    await for (final response in getFileStream(
+    await for (final response in _getFileStream(
       url,
-      key: originalKey,
-      headers: headers,
-      withProgress: withProgress,
+      originalKey,
+      headers,
+      withProgress,
+      abandoned: abandoned,
     )) {
       if (response is DownloadProgress) {
         yield response;

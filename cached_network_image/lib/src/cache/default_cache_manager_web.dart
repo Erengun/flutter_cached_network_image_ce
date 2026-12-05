@@ -683,7 +683,11 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     );
   }
 
-  bool _isOverCapacity() => _isOverCount() || _isOverByteLimit();
+  /// The byte part stays off once [dispose] has started, so full sweeps and
+  /// their reruns stop evicting by bytes too.
+  bool _isOverCapacity() =>
+      _isOverCount() ||
+      (_cleanup.byteLimitEvictionEnabled && _isOverByteLimit());
 
   bool _isOverCount() {
     final box = _metaBox;

@@ -3824,22 +3824,43 @@ void main() {
       expect(strategy.calls, 1);
     });
 
-    test('an initialization finishing during dispose keeps byte passes off',
+    test('an initialization finishing during dispose does not evict by bytes',
         () async {
       final dir = tempDir('byte_limit_dispose_init_');
       final writer = DefaultCacheManager(
         cacheDirectoryProvider: () async => dir,
         cleanupOnInitialize: false,
       );
-      final blockedPath = (await writer.putFile(
-              'https://example.com/a.bin', List.filled(60, 0),
-              key: 'a', fileExtension: 'bin'))
-          .path;
+      await writer.putFile('https://example.com/a.bin', List.filled(60, 0),
+          key: 'a', fileExtension: 'bin');
       await writer.dispose();
 
       final strategy = _CountingLruCleanupStrategy();
       final manager = DefaultCacheManager(
         cacheDirectoryProvider: () async => dir,
+        maxCacheSizeInBytes: 50,
+        cleanupStrategy: strategy,
+      );
+      addTearDown(manager.dispose);
+
+      unawaited(manager.getFileFromCache('missing'));
+      await manager.dispose();
+
+      expect(strategy.calls, 0);
+      final reader = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+      );
+      addTearDown(reader.dispose);
+      expect(await reader.getFileFromCache('a'), isNotNull);
+    });
+
+    test('a full sweep running at dispose does not evict by bytes', () async {
+      final dir = tempDir('byte_limit_dispose_sweep_');
+      final strategy = _CountingLruCleanupStrategy();
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
         maxCacheSizeInBytes: 50,
         cleanupStrategy: strategy,
       );
@@ -3851,30 +3872,41 @@ void main() {
           await manager.dispose();
         } on Object catch (_) {}
       });
+      final t0 = DateTime.utc(2026, 1, 1);
+      final expiredPath = (await withClock(
+        Clock.fixed(t0),
+        () => manager.putFile('https://example.com/x.bin', List.filled(10, 0),
+            key: 'x', fileExtension: 'bin', maxAge: const Duration(seconds: 1)),
+      ))
+          .path;
 
       await io.IOOverrides.runZoned(
-        () async {
-          unawaited(manager.getFileFromCache('missing'));
-          final disposing = manager.dispose();
-          // The initialization sweep evicts a; stores made meanwhile are not
-          // its candidates, so it ends over the limit.
-          await deleteStarted.future;
-          for (final key in ['b', 'c']) {
-            await manager.putFile(
-                'https://example.com/$key.bin', List.filled(30, 0),
-                key: key, fileExtension: 'bin');
-          }
-          releaseDelete.complete();
-          await disposing;
-        },
+        () => withClock(
+          Clock.fixed(t0.add(const Duration(hours: 1))),
+          () async {
+            // The sweep blocks deleting the expired x.
+            final sweep = manager.startCleanup();
+            await deleteStarted.future;
+            // Over the limit: asks the sweep in flight to run again.
+            for (final key in ['a', 'b']) {
+              await manager.putFile(
+                  'https://example.com/$key.bin', List.filled(30, 0),
+                  key: key, fileExtension: 'bin');
+            }
+            final disposing = manager.dispose();
+            releaseDelete.complete();
+            await sweep;
+            await disposing;
+          },
+        ),
         createFile: (filePath) {
           final file = Zone.root.run(() => io.File(filePath));
-          if (filePath != blockedPath) return file;
+          if (filePath != expiredPath) return file;
           return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
         },
       );
 
-      expect(strategy.calls, 1);
+      expect(strategy.calls, 0);
     });
 
     test('byte eviction stops when a concurrent removal reaches the limit',

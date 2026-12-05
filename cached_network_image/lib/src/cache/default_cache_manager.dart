@@ -467,8 +467,13 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         rawResponse = null;
       }
 
-      // _processResponse reads the stream; client must remain open until done
-      yield* _processResponse(url, key, withProgress, processedRes);
+      // _processResponse reads the stream; client must remain open until done.
+      // `await for`, unlike `yield*`, throws status and body errors into the
+      // catch below, so they reach onError.
+      await for (final event
+          in _processResponse(url, key, withProgress, processedRes)) {
+        yield event;
+      }
     } catch (e, st) {
       final response = rawResponse;
       if (response != null) {

@@ -282,6 +282,49 @@ void main() {
       );
     });
 
+    test('invalid status code reaches onError', () async {
+      final mockClient = http_testing.MockClient(
+        (_) async => http.Response('Unavailable', 503),
+      );
+
+      final interceptor = _ErrorResolvingInterceptor(_pngBytes);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      final info = await firstFileInfo(
+        manager.getFileStream('https://example.com/status503.png'),
+      );
+
+      expect(await info.file.readAsBytes(), _pngBytes);
+    });
+
+    test('error while reading the body reaches onError', () async {
+      final mockClient = http_testing.MockClient.streaming((_, __) async {
+        final body = StreamController<List<int>>();
+        body
+          ..add(_pngBytes.sublist(0, 8))
+          ..addError(http.ClientException('connection closed'))
+          ..close();
+        return http.StreamedResponse(body.stream, 200);
+      });
+
+      final interceptor = _ErrorResolvingInterceptor(_pngBytes);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      final info = await firstFileInfo(
+        manager.getFileStream('https://example.com/body-error.png'),
+      );
+
+      expect(await info.file.readAsBytes(), _pngBytes);
+    });
+
     test('onError next() preserves HttpExceptionWithStatus identity for 404',
         () async {
       final interceptor = _PassthroughErrorInterceptor();

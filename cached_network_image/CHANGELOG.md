@@ -1,3 +1,7 @@
+## Unreleased
+
+* **Fix:** HTTP interceptors' `onError` was only called when sending the request failed. Errors after the response arrived went straight to the caller: invalid status codes (for example 404 or 503), errors while reading the body, and errors while writing the file to the cache. `onError` now receives them, as documented. An interceptor that resolves every error now also handles these.
+
 ## [4.14.0] - 2026-12-05
 
 * **Feature:** Added `DefaultCacheManager.getCacheSize()`, which returns the total size in bytes of the images stored in the cache, or `0` when the cache is empty. Flutter's in-memory `ImageCache` is not counted. On IO the sizes are read from the files on disk, so files the OS has already removed are not counted. On Web it counts only images cached through the cache manager (`ImageRenderMethodForWeb.HttpGet`). Requested in issue #83.

@@ -303,7 +303,7 @@ Failing to call any will stall the pipeline permanently.
 | :--- | :--- | :--- |
 | `onRequest` | Before HTTP call | `next(request)` · `resolve(response)` · `reject(error)` |
 | `onResponse` | After HTTP response received | `next(response)` · `resolve(response)` · `reject(error)` |
-| `onError` | HTTP call threw | `next(error, st)` · `resolve(response)` · `reject(error)` |
+| `onError` | Sending, the status check, reading the body, or storing the file failed | `next(error, st)` · `resolve(response)` · `reject(error)` |
 
 ### Cache Interceptors
 

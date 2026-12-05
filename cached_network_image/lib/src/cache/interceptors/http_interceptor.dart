@@ -137,8 +137,8 @@ class HttpErrorHandler {
 /// request again.
 ///
 /// Each hook MUST call exactly one of [handler.next], [handler.resolve], or
-/// [handler.reject]. Failing to call any method will permanently stall the
-/// request pipeline.
+/// [handler.reject], or in [onError] [HttpErrorHandler.retry]. Failing to call
+/// any method will permanently stall the request pipeline.
 abstract class HttpInterceptor {
   const HttpInterceptor();
 

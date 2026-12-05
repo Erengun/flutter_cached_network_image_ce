@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math';
 
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
 import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
 
 import 'http_interceptor.dart';
+import 'socket_error.dart' if (dart.library.io) 'socket_error_io.dart';
 
 /// Retries failed downloads with exponential backoff.
 ///
@@ -41,7 +43,8 @@ final class RetryInterceptor extends HttpInterceptor {
   /// Requests sent per download in total, the first one included.
   final int maxAttempts;
 
-  /// The wait before the first retry. It doubles for each later retry.
+  /// The wait before the first retry. It doubles for each later retry, up
+  /// to 2^30 times this value.
   final Duration retryDelay;
 
   /// How many retries may run at once across all downloads, or null for no
@@ -56,12 +59,13 @@ final class RetryInterceptor extends HttpInterceptor {
   /// Whether an error is worth retrying. Defaults to [defaultRetryIf].
   final bool Function(Object error) retryIf;
 
-  /// Retries network errors, timeouts, and HTTP 408, 429 and 5xx.
+  /// Retries network errors, including socket and TLS errors, timeouts, and
+  /// HTTP 408, 429 and 5xx.
   static bool defaultRetryIf(Object error) => switch (error) {
         http.ClientException() || TimeoutException() => true,
         HttpExceptionWithStatus(:final statusCode) =>
           statusCode == 408 || statusCode == 429 || statusCode >= 500,
-        _ => false,
+        _ => isSocketError(error),
       };
 
   int _activeRetries = 0;
@@ -70,17 +74,32 @@ final class RetryInterceptor extends HttpInterceptor {
   /// When each URL ran out of attempts, for [resetAfter].
   final _exhaustedAt = <String, DateTime>{};
 
+  /// Cooling-down URLs that got a 200 response. The body can still fail, so
+  /// the cooldown ends only when the next download of the URL starts without
+  /// an error in between.
+  final _pendingResets = <String>{};
+
+  @override
+  void onRequest(HttpRequestData request, HttpRequestHandler handler) {
+    // If an earlier interceptor rewrote the URL, this never matches and the
+    // cooldown ends after resetAfter instead.
+    if (_pendingResets.remove(request.url)) _exhaustedAt.remove(request.url);
+    handler.next(request);
+  }
+
   @override
   void onResponse(HttpResponseData response, HttpResponseHandler handler) {
     final status = response.response.statusCode;
-    if (status == 200 || status == 202) {
-      _exhaustedAt.remove(response.originalUrl);
+    if ((status == 200 || status == 202) &&
+        _exhaustedAt.containsKey(response.originalUrl)) {
+      _pendingResets.add(response.originalUrl);
     }
     handler.next(response);
   }
 
   @override
   void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
+    _pendingResets.remove(handler.originalUrl);
     if (!retryIf(error) || _coolingDown(handler)) {
       handler.next(error, stackTrace);
       return;
@@ -94,7 +113,7 @@ final class RetryInterceptor extends HttpInterceptor {
   }
 
   Future<void> _retry(HttpErrorHandler handler) async {
-    await Future<void>.delayed(retryDelay * (1 << handler.retryCount));
+    await Future<void>.delayed(retryDelay * (1 << min(handler.retryCount, 30)));
     await _acquireSlot();
     try {
       await handler.retry();
@@ -120,6 +139,7 @@ final class RetryInterceptor extends HttpInterceptor {
     _exhaustedAt
       ..removeWhere((_, at) => now.difference(at) >= resetAfter)
       ..[url] = now;
+    _pendingResets.removeWhere((url) => !_exhaustedAt.containsKey(url));
   }
 
   Future<void> _acquireSlot() {

@@ -43,6 +43,12 @@ final _transient = http.ClientException('connection reset');
 void _fail(RetryInterceptor interceptor, _Probe probe, [Object? error]) =>
     interceptor.onError(error ?? _transient, StackTrace.current, probe.handler);
 
+void _start(RetryInterceptor interceptor, {String url = _url}) =>
+    interceptor.onRequest(
+      HttpRequestData(url: url, headers: {}),
+      HttpRequestHandler.create((_) {}, (_) {}, (_, __) {}),
+    );
+
 void _succeed(RetryInterceptor interceptor, {String url = _url}) =>
     interceptor.onResponse(
       HttpResponseData(
@@ -57,6 +63,17 @@ void main() {
     test('retries network errors, timeouts, 408, 429 and 5xx', () {
       expect(RetryInterceptor.defaultRetryIf(_transient), isTrue);
       expect(RetryInterceptor.defaultRetryIf(TimeoutException('slow')), isTrue);
+      // IOClient passes these through unwrapped when a body read fails.
+      expect(
+        RetryInterceptor.defaultRetryIf(
+          const io.SocketException('Connection reset by peer'),
+        ),
+        isTrue,
+      );
+      expect(
+        RetryInterceptor.defaultRetryIf(const io.HandshakeException('bad')),
+        isTrue,
+      );
       for (final status in [408, 429, 500, 502, 503, 504]) {
         expect(
           RetryInterceptor.defaultRetryIf(
@@ -149,6 +166,22 @@ void main() {
         expect(third.retries, hasLength(1));
       });
     });
+
+    test('caps the backoff at 2^30 times retryDelay', () {
+      fakeAsync((async) {
+        final interceptor = RetryInterceptor(
+          maxAttempts: 100,
+          retryDelay: const Duration(microseconds: 1),
+        );
+        final late = _Probe(retryCount: 63);
+        _fail(interceptor, late);
+
+        async.elapse(const Duration(microseconds: (1 << 30) - 1));
+        expect(late.retries, isEmpty);
+        async.elapse(const Duration(microseconds: 1));
+        expect(late.retries, hasLength(1));
+      });
+    });
   });
 
   group('RetryInterceptor.maxConcurrentRetries', () {
@@ -226,7 +259,7 @@ void main() {
       });
     });
 
-    test('a successful response resets the url right away', () {
+    test('a successful download resets the url for the next download', () {
       fakeAsync((async) {
         final interceptor = RetryInterceptor(
           maxAttempts: 2,
@@ -236,10 +269,35 @@ void main() {
         _fail(interceptor, _Probe(retryCount: 1));
         _succeed(interceptor);
 
+        _start(interceptor);
         final next = _Probe();
         _fail(interceptor, next);
         async.flushTimers();
         expect(next.retries, hasLength(1));
+      });
+    });
+
+    test('a 200 response whose body then fails keeps the cooldown', () {
+      fakeAsync((async) {
+        final interceptor = RetryInterceptor(
+          maxAttempts: 2,
+          retryDelay: Duration.zero,
+          resetAfter: const Duration(minutes: 1),
+        );
+        _fail(interceptor, _Probe(retryCount: 1));
+
+        _start(interceptor);
+        _succeed(interceptor); // headers arrive
+        final bodyFailure = _Probe();
+        _fail(interceptor, bodyFailure); // then the body drops
+        async.flushTimers();
+        expect(bodyFailure.retries, isEmpty);
+
+        _start(interceptor);
+        final next = _Probe();
+        _fail(interceptor, next);
+        async.flushTimers();
+        expect(next.retries, isEmpty);
       });
     });
 

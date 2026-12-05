@@ -347,6 +347,139 @@ void main() {
       await manager.dispose();
     });
   });
+
+  group('onError retry()', () {
+    test('resends the request and caches the retried response', () async {
+      final sent = <http.BaseRequest>[];
+      final mockClient = http_testing.MockClient((request) async {
+        sent.add(request);
+        if (sent.length == 1) throw http.ClientException('connection reset');
+        return http.Response.bytes(_pngBytes, 200);
+      });
+
+      final interceptor = _RetryingErrorInterceptor(
+        maxRetries: 1,
+        headers: {'x-retry': 'yes'},
+      );
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      final info = await firstFileInfo(
+        manager.getFileStream('https://example.com/retry1.png'),
+      );
+
+      expect(sent, hasLength(2));
+      expect(sent.last.headers['x-retry'], 'yes');
+      expect(await info.file.readAsBytes(), _pngBytes);
+    });
+
+    test('an error while reading the body reaches onError and is retried',
+        () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient.streaming((_, __) async {
+        sends++;
+        if (sends == 1) {
+          final body = StreamController<List<int>>();
+          body
+            ..add(_pngBytes.sublist(0, 8))
+            ..addError(http.ClientException('connection closed'))
+            ..close();
+          return http.StreamedResponse(body.stream, 200);
+        }
+        return http.StreamedResponse(Stream.value(_pngBytes), 200);
+      });
+
+      final interceptor = _RetryingErrorInterceptor(maxRetries: 1);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      final info = await firstFileInfo(
+        manager.getFileStream('https://example.com/retry5.png'),
+      );
+
+      expect(sends, 2);
+      expect(interceptor.retryCounts, [0]);
+      expect(await info.file.readAsBytes(), _pngBytes);
+    });
+
+    test('failed retries re-enter onError with an increasing retryCount',
+        () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((request) async {
+        sends++;
+        return http.Response('Unavailable', 503);
+      });
+
+      final interceptor = _RetryingErrorInterceptor(maxRetries: 2);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      await expectLater(
+        manager.getFileStream('https://example.com/retry2.png').toList(),
+        throwsA(
+          isA<HttpExceptionWithStatus>()
+              .having((e) => e.statusCode, 'statusCode', 503),
+        ),
+      );
+      expect(sends, 3);
+      expect(interceptor.retryCounts, [0, 1, 2]);
+      expect(
+        interceptor.originalUrls.toSet(),
+        {'https://example.com/retry2.png'},
+      );
+    });
+
+    test('retry() future settles before the retried attempt reaches onError',
+        () async {
+      final mockClient = http_testing.MockClient((request) async {
+        throw http.ClientException('offline');
+      });
+
+      final interceptor = _RetryingErrorInterceptor(maxRetries: 1);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      await expectLater(
+        manager.getFileStream('https://example.com/retry3.png').toList(),
+        throwsA(isA<http.ClientException>()),
+      );
+      expect(interceptor.events, ['error 0', 'retry settled', 'error 1']);
+    });
+
+    test('retry() future settles when the retried download succeeds', () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((request) async {
+        sends++;
+        if (sends == 1) throw http.ClientException('offline');
+        return http.Response.bytes(_pngBytes, 200);
+      });
+
+      final interceptor = _RetryingErrorInterceptor(maxRetries: 1);
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      await firstFileInfo(
+        manager.getFileStream('https://example.com/retry4.png'),
+      );
+      await interceptor.lastRetry;
+      expect(interceptor.events, ['error 0', 'retry settled']);
+    });
+  });
 }
 
 // ── Test interceptor implementations ────────────────────────────────────────
@@ -446,5 +579,30 @@ class _PassthroughErrorInterceptor extends HttpInterceptor {
   @override
   void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
     handler.next(error, stackTrace);
+  }
+}
+
+class _RetryingErrorInterceptor extends HttpInterceptor {
+  _RetryingErrorInterceptor({required this.maxRetries, this.headers});
+
+  final int maxRetries;
+  final Map<String, String>? headers;
+  final retryCounts = <int>[];
+  final originalUrls = <String>[];
+  final events = <String>[];
+  Future<void>? lastRetry;
+
+  @override
+  void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
+    retryCounts.add(handler.retryCount);
+    originalUrls.add(handler.originalUrl);
+    events.add('error ${handler.retryCount}');
+    if (handler.retryCount >= maxRetries) {
+      handler.next(error, stackTrace);
+      return;
+    }
+    final request = handler.request;
+    if (headers != null) request.headers.addAll(headers!);
+    lastRetry = handler.retry(request).then((_) => events.add('retry settled'));
   }
 }

@@ -303,7 +303,33 @@ Failing to call any will stall the pipeline permanently.
 | :--- | :--- | :--- |
 | `onRequest` | Before HTTP call | `next(request)` · `resolve(response)` · `reject(error)` |
 | `onResponse` | After HTTP response received | `next(response)` · `resolve(response)` · `reject(error)` |
-| `onError` | Sending, the status check, reading the body, or storing the file failed | `next(error, st)` · `resolve(response)` · `reject(error)` |
+| `onError` | Sending, the status check, reading the body, or storing the file failed | `next(error, st)` · `resolve(response)` · `reject(error)` · `retry([request])` |
+
+In `onError`, `handler.request`, `handler.originalUrl` and `handler.retryCount` describe the failed
+attempt. `handler.retry()` sends the request again; a new failure comes back to `onError` with
+`retryCount` one higher.
+
+#### Retrying failed downloads
+
+`RetryInterceptor` retries network errors, timeouts, and HTTP 408, 429 and 5xx with exponential backoff:
+
+```dart
+final manager = DefaultCacheManager(
+  httpInterceptors: [
+    RetryInterceptor(
+      maxAttempts: 3, // requests per download, the first one included
+      retryDelay: const Duration(seconds: 1), // doubles for each later retry
+      maxConcurrentRetries: 3, // across all downloads
+      resetAfter: const Duration(minutes: 1),
+    ),
+  ],
+);
+```
+
+`maxConcurrentRetries` keeps an image-heavy list from retrying every failed image at once when the
+network comes back. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
+without retrying until that time has passed or a download of it succeeds. Pass `retryIf` to choose
+which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 
 ### Cache Interceptors
 

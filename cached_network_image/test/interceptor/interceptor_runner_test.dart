@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' as io;
 
 import 'package:cached_network_image_ce/src/cache/cache_entry_metadata.dart';
@@ -10,6 +11,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+const _url = 'https://example.com/image.jpg';
 
 HttpRequestData _request({
   String url = 'https://example.com/image.jpg',
@@ -144,6 +147,18 @@ class _RejectErrorInterceptor extends HttpInterceptor {
   @override
   void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) =>
       handler.reject(newError);
+}
+
+class _CapturingErrorInterceptor extends HttpInterceptor {
+  _CapturingErrorInterceptor(this.onHandler, {this.retries = false});
+  final void Function(HttpErrorHandler handler) onHandler;
+  final bool retries;
+
+  @override
+  void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
+    onHandler(handler);
+    if (!retries) handler.next(error, stackTrace);
+  }
 }
 
 class _RejectHitInterceptor extends CacheInterceptor {
@@ -345,7 +360,13 @@ void main() {
     final originalSt = StackTrace.current;
 
     test('empty list returns HttpErrorRethrow with original error', () async {
-      final result = await runOnErrorChain([], originalError, originalSt);
+      final result = await runOnErrorChain(
+        [],
+        originalError,
+        originalSt,
+        request: _request(),
+        originalUrl: _url,
+      );
       expect(result, isA<HttpErrorRethrow>());
       expect((result as HttpErrorRethrow).error, same(originalError));
     });
@@ -355,6 +376,8 @@ void main() {
         [_NextErrorInterceptor()],
         originalError,
         originalSt,
+        request: _request(),
+        originalUrl: _url,
       );
       expect(result, isA<HttpErrorRethrow>());
       expect((result as HttpErrorRethrow).error, same(originalError));
@@ -367,6 +390,8 @@ void main() {
         [_ResolveErrorInterceptor(resolveResp)],
         originalError,
         originalSt,
+        request: _request(),
+        originalUrl: _url,
       );
       expect(result, isA<HttpErrorResolved>());
       expect((result as HttpErrorResolved).response.response.statusCode, 200);
@@ -380,9 +405,69 @@ void main() {
         [_RejectErrorInterceptor(newError)],
         originalError,
         originalSt,
+        request: _request(),
+        originalUrl: _url,
       );
       expect(result, isA<HttpErrorRethrow>());
       expect((result as HttpErrorRethrow).error, same(newError));
+    });
+
+    test('handler exposes the failed request, original url and retry count',
+        () async {
+      HttpErrorHandler? seen;
+      await runOnErrorChain(
+        [_CapturingErrorInterceptor((h) => seen = h)],
+        originalError,
+        originalSt,
+        request: _request(url: 'https://cdn.example.com/a.jpg'),
+        originalUrl: _url,
+        retryCount: 2,
+      );
+      expect(seen!.request.url, 'https://cdn.example.com/a.jpg');
+      expect(seen!.originalUrl, _url);
+      expect(seen!.retryCount, 2);
+    });
+
+    test('retry() returns HttpErrorRetry and its future follows done',
+        () async {
+      Future<void>? retryFuture;
+      final result = await runOnErrorChain(
+        [
+          _CapturingErrorInterceptor(
+            (h) => retryFuture = h.retry(
+              HttpRequestData(url: h.request.url, headers: {'x-a': '1'}),
+            ),
+            retries: true,
+          ),
+        ],
+        originalError,
+        originalSt,
+        request: _request(),
+        originalUrl: _url,
+      );
+      expect(result, isA<HttpErrorRetry>());
+      final retry = result as HttpErrorRetry;
+      expect(retry.request.headers, {'x-a': '1'});
+
+      var settled = false;
+      unawaited(retryFuture!.then((_) => settled = true));
+      await Future<void>.delayed(Duration.zero);
+      expect(settled, isFalse);
+
+      retry.done.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(settled, isTrue);
+    });
+
+    test('retry() without a request resends the failed request', () async {
+      final result = await runOnErrorChain(
+        [_CapturingErrorInterceptor((h) => h.retry(), retries: true)],
+        originalError,
+        originalSt,
+        request: _request(headers: {'x-b': '2'}),
+        originalUrl: _url,
+      );
+      expect((result as HttpErrorRetry).request.headers, {'x-b': '2'});
     });
   });
 

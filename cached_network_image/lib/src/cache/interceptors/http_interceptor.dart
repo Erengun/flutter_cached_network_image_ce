@@ -76,19 +76,51 @@ class HttpResponseHandler {
 
 /// Handler for [HttpInterceptor.onError].
 ///
+/// Call exactly one of [next], [resolve], [reject], or [retry].
+///
 /// `.create()` is for internal use by the package only.
 class HttpErrorHandler {
   @internal
-  HttpErrorHandler.create(this._onNext, this._onResolve, this._onReject);
+  HttpErrorHandler.create(
+    this._onNext,
+    this._onResolve,
+    this._onReject, {
+    required this.request,
+    required this.originalUrl,
+    required Future<void> Function(HttpRequestData) onRetry,
+    this.retryCount = 0,
+  }) : _onRetry = onRetry;
 
   final void Function(Object, StackTrace) _onNext;
   final void Function(HttpResponseData) _onResolve;
   final void Function(Object, StackTrace?) _onReject;
+  final Future<void> Function(HttpRequestData) _onRetry;
+
+  /// The request that failed, as sent after the onRequest interceptors ran.
+  final HttpRequestData request;
+
+  /// The URL the download was started with. It is also the cache key's URL.
+  final String originalUrl;
+
+  /// How many times this download was already retried: 0 for the first
+  /// attempt.
+  final int retryCount;
 
   void next(Object error, StackTrace stackTrace) => _onNext(error, stackTrace);
   void resolve(HttpResponseData response) => _onResolve(response);
   void reject(Object error, [StackTrace? stackTrace]) =>
       _onReject(error, stackTrace);
+
+  /// Sends [request] again, or the failed [request] when omitted.
+  ///
+  /// The onRequest interceptors do not run again. The response goes through
+  /// the onResponse interceptors, and a new failure comes back to onError
+  /// with [retryCount] one higher. Progress events restart from zero.
+  ///
+  /// The returned future completes when the retried attempt settles: after
+  /// its response is processed, or before its error reaches onError.
+  Future<void> retry([HttpRequestData? request]) =>
+      _onRetry(request ?? this.request);
 }
 
 /// Abstract interceptor for HTTP requests and responses.
@@ -100,6 +132,9 @@ class HttpErrorHandler {
 /// - [next]: pass (possibly mutated) data to the next interceptor
 /// - [resolve]: short-circuit the chain with a synthetic response
 /// - [reject]: short-circuit the chain with an error
+///
+/// In [onError] you may call [HttpErrorHandler.retry] instead, to send the
+/// request again.
 ///
 /// Each hook MUST call exactly one of [handler.next], [handler.resolve], or
 /// [handler.reject]. Failing to call any method will permanently stall the

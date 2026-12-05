@@ -440,56 +440,86 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       return;
     }
 
-    final proceed = reqOutcome as HttpRequestProceed;
-    SharedHttpClientResponse? clientResponse;
-    http.StreamedResponse? rawResponse;
-    try {
-      clientResponse = await _httpClient.send(
-        uri: Uri.parse(proceed.data.url),
-        headers: proceed.data.headers,
-        connectionTimeout: connectionParameters?.connectionTimeout,
-      );
-      final response = clientResponse.response;
-      rawResponse = response;
+    var request = (reqOutcome as HttpRequestProceed).data;
+    var retryCount = 0;
+    Completer<void>? nextRetryDone;
+    // Each pass is one attempt; an onError retry() starts the next one.
+    while (true) {
+      // Completed when this attempt settles, if it is a retry.
+      final retryDone = nextRetryDone;
+      nextRetryDone = null;
+      SharedHttpClientResponse? clientResponse;
+      http.StreamedResponse? rawResponse;
+      try {
+        clientResponse = await _httpClient.send(
+          uri: Uri.parse(request.url),
+          headers: request.headers,
+          connectionTimeout: connectionParameters?.connectionTimeout,
+        );
+        final response = clientResponse.response;
+        rawResponse = response;
 
-      // Splice 2: run onResponse chain — interceptors may replace the response
-      final processedRes = await runOnResponseChain(
-        _httpInterceptors,
-        HttpResponseData(response: response, originalUrl: url),
-      );
-      if (!identical(processedRes.response, response)) {
-        await _cancelResponseStream(response);
-        rawResponse = null;
-      }
-      if (processedRes.response.statusCode != 200 &&
-          processedRes.response.statusCode != 202) {
-        // _processResponse owns cancellation for invalid responses.
-        rawResponse = null;
-      }
+        // Splice 2: run onResponse chain — interceptors may replace the response
+        final processedRes = await runOnResponseChain(
+          _httpInterceptors,
+          HttpResponseData(response: response, originalUrl: url),
+        );
+        if (!identical(processedRes.response, response)) {
+          await _cancelResponseStream(response);
+          rawResponse = null;
+        }
+        if (processedRes.response.statusCode != 200 &&
+            processedRes.response.statusCode != 202) {
+          // _processResponse owns cancellation for invalid responses.
+          rawResponse = null;
+        }
 
-      // _processResponse reads the stream; client must remain open until done.
-      // `await for`, unlike `yield*`, throws status and body errors into the
-      // catch below, so they reach onError.
-      await for (final event
-          in _processResponse(url, key, withProgress, processedRes)) {
-        yield event;
-      }
-    } catch (e, st) {
-      final response = rawResponse;
-      if (response != null) {
-        await _cancelResponseStream(response);
-      }
-
-      // Splice 3: run onError chain for all errors (network, status, stream)
-      final errorOutcome = await runOnErrorChain(_httpInterceptors, e, st);
-      if (errorOutcome is HttpErrorResolved) {
-        yield* _processResponse(url, key, withProgress, errorOutcome.response);
+        // _processResponse reads the stream; client must remain open until done.
+        // `await for`, unlike `yield*`, throws status and body errors into the
+        // catch below, so they reach onError.
+        await for (final event
+            in _processResponse(url, key, withProgress, processedRes)) {
+          yield event;
+        }
         return;
+      } catch (e, st) {
+        final response = rawResponse;
+        if (response != null) {
+          await _cancelResponseStream(response);
+        }
+        // Free the client lease now; onError may wait out a retry backoff.
+        clientResponse?.release();
+        if (retryDone != null) {
+          // Settle before onError runs, so an interceptor that waits on this
+          // attempt can free its slot before it retries again.
+          retryDone.complete();
+          await retryDone.future;
+        }
+
+        // Splice 3: run onError chain for all errors (network, status, stream)
+        final errorOutcome = await runOnErrorChain(
+          _httpInterceptors,
+          e,
+          st,
+          request: request,
+          originalUrl: url,
+          retryCount: retryCount,
+        );
+        switch (errorOutcome) {
+          case HttpErrorResolved(:final response):
+            yield* _processResponse(url, key, withProgress, response);
+            return;
+          case HttpErrorRetry(request: final retried, :final done):
+            request = retried;
+            nextRetryDone = done;
+            retryCount++;
+          case HttpErrorRethrow(:final error, :final stackTrace):
+            Error.throwWithStackTrace(error, stackTrace);
+        }
+      } finally {
+        clientResponse?.release();
+        if (retryDone != null && !retryDone.isCompleted) retryDone.complete();
       }
-      final rethrow_ = errorOutcome as HttpErrorRethrow;
-      Error.throwWithStackTrace(rethrow_.error, rethrow_.stackTrace);
-    } finally {
-      clientResponse?.release();
     }
   }
 

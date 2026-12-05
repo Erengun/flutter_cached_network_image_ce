@@ -39,6 +39,15 @@ final class HttpErrorResolved extends HttpErrorOutcome {
   final HttpResponseData response;
 }
 
+/// An interceptor asked to send [request] again.
+///
+/// The caller completes [done] when the retried attempt settles.
+final class HttpErrorRetry extends HttpErrorOutcome {
+  HttpErrorRetry(this.request, this.done);
+  final HttpRequestData request;
+  final Completer<void> done;
+}
+
 // ── Cache hit chain ──────────────────────────────────────────────────────────
 
 sealed class CacheHitOutcome {}
@@ -118,8 +127,11 @@ Future<HttpResponseData> runOnResponseChain(
 Future<HttpErrorOutcome> runOnErrorChain(
   List<HttpInterceptor> interceptors,
   Object error,
-  StackTrace stackTrace,
-) async {
+  StackTrace stackTrace, {
+  required HttpRequestData request,
+  required String originalUrl,
+  int retryCount = 0,
+}) async {
   if (interceptors.isEmpty) return HttpErrorRethrow(error, stackTrace);
 
   final completer = Completer<HttpErrorOutcome>();
@@ -135,6 +147,19 @@ Future<HttpErrorOutcome> runOnErrorChain(
       (response) => completer.complete(HttpErrorResolved(response)),
       (newErr, newSt) => completer
           .complete(HttpErrorRethrow(newErr, newSt ?? StackTrace.current)),
+      request: request,
+      originalUrl: originalUrl,
+      retryCount: retryCount,
+      onRetry: (retried) {
+        final done = Completer<void>();
+        completer.complete(
+          HttpErrorRetry(
+            HttpRequestData(url: retried.url, headers: Map.of(retried.headers)),
+            done,
+          ),
+        );
+        return done.future;
+      },
     );
     try {
       interceptors[index].onError(err, st, handler);

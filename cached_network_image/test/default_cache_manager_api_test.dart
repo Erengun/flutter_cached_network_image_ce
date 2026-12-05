@@ -4,6 +4,8 @@ import 'package:cached_network_image_ce/cached_network_image.dart';
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart' as http_testing;
 
 void main() {
   test('cleanup API has the same conditional-export surface', () async {
@@ -22,6 +24,34 @@ void main() {
 
     await manager.dispose();
   });
+
+  test('HTTP interceptors run on web', () async {
+    var sends = 0;
+    final manager = DefaultCacheManager(
+      httpClientFactory: () => http_testing.MockClient((request) async {
+        sends++;
+        if (sends == 1) throw http.ClientException('offline');
+        return http.Response.bytes([1, 2, 3], 200);
+      }),
+      httpInterceptors: [
+        RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
+      ],
+    );
+    addTearDown(() async {
+      try {
+        await manager.emptyCache();
+      } finally {
+        await manager.dispose();
+      }
+    });
+
+    final file = await manager
+        .getFileStream('https://example.com/interceptor-api.png')
+        .firstWhere((response) => response is FileInfo) as FileInfo;
+
+    expect(sends, 2);
+    expect(await file.file.readAsBytes(), [1, 2, 3]);
+  }, skip: !kIsWeb); // IO is covered by test/interceptor/.
 
   test('directory providers are accepted on every platform', () async {
     Future<Directory> provider() async => Directory.systemTemp;

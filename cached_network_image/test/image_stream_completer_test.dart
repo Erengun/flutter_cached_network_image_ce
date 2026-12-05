@@ -74,6 +74,15 @@ class MockCodec implements Codec {
   }
 }
 
+/// A codec whose decode fails before it returns a future.
+class _SyncThrowingCodec extends MockCodec {
+  @override
+  Future<FrameInfo> getNextFrame() {
+    numFramesAsked += 1;
+    throw 'sync decode error';
+  }
+}
+
 class FakeEventReportingImageStreamCompleter extends ImageStreamCompleter {
   FakeEventReportingImageStreamCompleter({
     Stream<ImageChunkEvent>? chunkEvents,
@@ -635,6 +644,51 @@ void main() {
 
     imageStream.removeListener(streamListener);
     handle.dispose();
+  });
+
+  testWidgets('A switched-in codec is disposed once if its decode disposes',
+      (WidgetTester tester) async {
+    const frameDuration = Duration(milliseconds: 200);
+    final codecStream = StreamController<Codec>();
+    final gifCodec = MockCodec()
+      ..frameCount = 3
+      ..repetitionCount = -1;
+    final refreshedCodec = _SyncThrowingCodec()..frameCount = 1;
+    final MultiImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    // No keepAlive handle: removing the listener on the refreshed codec's
+    // decode error disposes the completer from inside the switch.
+    late final ImageStreamListener streamListener;
+    streamListener = ImageStreamListener(
+      (ImageInfo _, bool __) {},
+      onError: (Object error, StackTrace? _) {
+        if (error == 'sync decode error') {
+          imageStream.removeListener(streamListener);
+        }
+      },
+    );
+    imageStream.addListener(streamListener);
+
+    codecStream.add(gifCodec);
+    await tester.idle();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image20x10));
+    await tester.idle();
+    await tester.pump();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image200x100));
+    await tester.idle();
+    await tester.pump(const Duration(milliseconds: 50));
+    codecStream.add(refreshedCodec);
+    await tester.idle();
+    await tester.pump(frameDuration);
+
+    // The GIF's third frame fails, which switches in the buffered codec.
+    gifCodec.failNextFrame('frame completion error');
+    await tester.idle();
+    expect(refreshedCodec.numFramesAsked, 1);
+    expect(refreshedCodec.numDisposals, 1);
   });
 
   testWidgets('A retained single frame ignores the previous codec timing',

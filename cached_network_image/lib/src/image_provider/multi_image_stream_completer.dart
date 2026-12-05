@@ -127,8 +127,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
 
   void _switchToNewCodec() {
     _timer = null;
-    _handleCodecReady(_nextImageCodec!);
+    // Clear the buffer first: a listener reached from the decode below can
+    // dispose the completer, which must not dispose this codec a second time.
+    final codec = _nextImageCodec!;
     _nextImageCodec = null;
+    _handleCodecReady(codec);
   }
 
   void _handleCodecReady(ui.Codec codec) {

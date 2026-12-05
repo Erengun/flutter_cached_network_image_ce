@@ -3907,6 +3907,56 @@ void main() {
       final cached = await manager.getFileFromCache(url);
       expect(await cached!.file.readAsBytes(), [2]);
     });
+
+    test(
+        'an oversized putFile keeps metadata a concurrent store of another '
+        'extension wrote', () async {
+      final dir = tempDir('oversized_vs_ext_');
+      final manager = DefaultCacheManager(
+        cacheDirectoryProvider: () async => dir,
+        cleanupOnInitialize: false,
+        maxCacheSizeInBytes: 10,
+      );
+      final deleteStarted = Completer<void>();
+      final releaseDelete = Completer<void>();
+      addTearDown(() async {
+        if (!releaseDelete.isCompleted) releaseDelete.complete();
+        try {
+          await manager.dispose();
+        } on Object catch (_) {}
+      });
+      const url = 'https://example.com/raced-ext';
+      final oldPath =
+          (await manager.putFile(url, [1], fileExtension: 'jpg')).path;
+
+      await io.IOOverrides.runZoned(
+        () async {
+          final oversized =
+              manager.putFile(url, List.filled(20, 0), fileExtension: 'jpg');
+          await deleteStarted.future;
+          // Waits on the old path's deletion before replacing the metadata.
+          final normal = manager.putFile(url, [2], fileExtension: 'png');
+          await pumpEventQueue();
+          releaseDelete.complete();
+          await normal;
+          final delivered = await oversized;
+          addTearDown(() {
+            try {
+              io.File(delivered.path).deleteSync();
+            } on Object catch (_) {}
+          });
+        },
+        createFile: (filePath) {
+          final file = Zone.root.run(() => io.File(filePath));
+          if (filePath != oldPath || deleteStarted.isCompleted) return file;
+          return _BlockingDeleteFile(file, deleteStarted, releaseDelete);
+        },
+      );
+
+      final cached = await manager.getFileFromCache(url);
+      expect(cached, isNotNull);
+      expect(await cached!.file.readAsBytes(), [2]);
+    });
   });
   group('DefaultCacheManager oversized downloads', () {
     Future<(FileInfo, int)> download({required bool failRename}) async {

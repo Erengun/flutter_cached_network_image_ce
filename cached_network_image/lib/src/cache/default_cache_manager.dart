@@ -17,6 +17,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
+import 'cache_directory_provider.dart';
 import 'cache_entry_metadata.dart';
 import 'cleanup_coordinator.dart';
 import 'cleanup_strategy.dart';
@@ -25,6 +26,7 @@ import 'interceptors/http_interceptor.dart';
 import 'interceptors/interceptor_runner.dart';
 import 'shared_http_client.dart';
 
+export 'cache_directory_provider.dart';
 export 'cache_entry_metadata.dart';
 
 const _kBoxName = 'cached_network_image_cache';
@@ -48,11 +50,6 @@ String _sanitizeBoxKey(String key) {
   // 255 max limit. 255 - 64 (sha256 hex length) - 1 (underscore) = 190
   return '${key.substring(0, 190)}_$hash';
 }
-
-/// Signature for a function that returns a cache base directory.
-///
-/// Defaults to [getTemporaryDirectory] when not specified.
-typedef CacheDirectoryProvider = Future<io.Directory> Function();
 
 /// Default cache manager implementation using Hive CE for metadata storage,
 /// the http package for downloads, and path_provider for file system access.

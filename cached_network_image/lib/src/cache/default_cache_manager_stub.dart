@@ -1,8 +1,13 @@
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
 import 'package:file/file.dart';
+import 'package:http/http.dart' as http;
 
+import 'cache_directory_provider.dart';
 import 'cleanup_strategy.dart';
+import 'interceptors/cache_interceptor.dart';
+import 'interceptors/http_interceptor.dart';
 
+export 'cache_directory_provider.dart';
 export 'cache_entry_metadata.dart';
 
 /// Stub [DefaultCacheManager] for unsupported platforms.
@@ -17,6 +22,11 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     this.maxCacheSizeInBytes,
     this.cleanupOnInitialize = true,
     ConnectionParameters? connectionParameters,
+    http.Client Function()? httpClientFactory,
+    CacheDirectoryProvider? cacheDirectoryProvider,
+    CacheDirectoryProvider? metadataDirectoryProvider,
+    List<HttpInterceptor> httpInterceptors = const [],
+    List<CacheInterceptor> cacheInterceptors = const [],
     CleanupStrategy? cleanupStrategy,
   }) {
     throw UnsupportedError(

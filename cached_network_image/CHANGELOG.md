@@ -1,3 +1,7 @@
+## Unreleased
+
+* **Fix:** `flutter analyze` rejected `httpClientFactory`, `cacheDirectoryProvider`, `metadataDirectoryProvider`, `httpInterceptors` and `cacheInterceptors` on `DefaultCacheManager`, and reported `CacheDirectoryProvider` as undefined, when imported through `package:cached_network_image_ce/cached_network_image.dart`. The analyzer reads the stub `DefaultCacheManager`, which lacked these parameters. The stub now declares them and exports `CacheDirectoryProvider`. A test keeps the stub's constructor in step with the IO one (issue #94).
+
 ## [4.14.0] - 2026-12-05
 
 * **Feature:** Added `DefaultCacheManager.getCacheSize()`, which returns the total size in bytes of the images stored in the cache, or `0` when the cache is empty. Flutter's in-memory `ImageCache` is not counted. On IO the sizes are read from the files on disk, so files the OS has already removed are not counted. On Web it counts only images cached through the cache manager (`ImageRenderMethodForWeb.HttpGet`). Requested in issue #83.

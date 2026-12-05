@@ -276,6 +276,8 @@ browser and are not counted.
 
 Intercept and modify HTTP requests, responses, and errors before they reach the cache layer.
 Useful for adding auth headers, logging, retrying, or short-circuiting with a synthetic response.
+Only available on native IO targets (Android, iOS, macOS, Linux, Windows); the web
+`DefaultCacheManager` has no `httpInterceptors` parameter.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';
@@ -296,14 +298,47 @@ final manager = DefaultCacheManager(
 );
 ```
 
-Each hook must call exactly one of `handler.next`, `handler.resolve`, or `handler.reject`.
-Failing to call any will stall the pipeline permanently.
+Each hook must call exactly one of `handler.next`, `handler.resolve`, or `handler.reject`; `onError`
+may call `handler.retry()` instead. Failing to call any will stall the pipeline permanently.
 
 | Hook | Trigger | Handler methods |
 | :--- | :--- | :--- |
 | `onRequest` | Before HTTP call | `next(request)` · `resolve(response)` · `reject(error)` |
 | `onResponse` | After HTTP response received | `next(response)` · `resolve(response)` · `reject(error)` |
-| `onError` | HTTP call threw | `next(error, st)` · `resolve(response)` · `reject(error)` |
+| `onError` | Sending, the status check, reading the body, or storing the file failed | `next(error, st)` · `resolve(response)` · `reject(error)` · `retry([request])` |
+
+In `onError`, `handler.request`, `handler.originalUrl` and `handler.retryCount` describe the failed
+attempt. `handler.retry()` sends the request again; a new failure comes back to `onError` with
+`retryCount` one higher.
+
+Failures while reading or storing a synthetic response, one passed to `resolve` in `onRequest` or
+`onError`, do not reach `onError`; they go to the caller.
+
+#### Retrying failed downloads
+
+`RetryInterceptor` retries network errors, timeouts, and HTTP 408, 429 and 5xx with exponential backoff:
+
+```dart
+final manager = DefaultCacheManager(
+  httpInterceptors: [
+    RetryInterceptor(
+      maxAttempts: 3, // requests per download, the first one included
+      retryDelay: const Duration(seconds: 1), // doubles for each later retry
+      maxConcurrentRetries: 3, // across all downloads
+      resetAfter: const Duration(minutes: 1),
+    ),
+  ],
+);
+```
+
+`maxConcurrentRetries` keeps an image-heavy list from retrying every failed image at once when the
+network comes back. A retry holds its slot until its response arrives or it fails. A download stops
+retrying once its stream is canceled (for example, the image scrolled away) or the cache manager is
+disposed. Set `ConnectionParameters.connectionTimeout` too, or a retry that hangs while connecting
+holds its slot until the OS gives up. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
+without retrying until that time has passed or a download of it succeeds. If an earlier interceptor
+rewrites the URL, only the time ends the wait. Pass `retryIf` to choose
+which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 
 ### Cache Interceptors
 

@@ -33,6 +33,12 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         _scale = scale {
     codec.listen(
       (event) {
+        if (__disposed) {
+          // A codec that finishes loading after the image is gone has no one
+          // to show it to.
+          event.dispose();
+          return;
+        }
         if (_timer != null) {
           // A previously buffered codec was never decoded from; drop it.
           _nextImageCodec?.dispose();
@@ -181,6 +187,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
       _lastAppFrameClock = clock.now();
       _emitFrame(ImageInfo(image: nextFrame.image.clone(), scale: _scale));
       nextFrame.image.dispose();
+      if (__disposed) {
+        // A listener removed itself from the emit callback and took the
+        // completer with it; the codecs are already released.
+        return;
+      }
       if (_framesEmitted % _codec!.frameCount == 0 && _nextImageCodec != null) {
         _switchToNewCodec();
       } else if (_codec!.frameCount == 1) {
@@ -311,7 +322,10 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         return;
       }
       if (frame == null) {
-        // The decode failed and was already reported.
+        // The decode failed and was already reported. Nothing further is
+        // scheduled, so a timer left set here would hold back replacements.
+        _timer?.cancel();
+        _timer = null;
         return;
       }
       final duration = _clampedDuration(frame);

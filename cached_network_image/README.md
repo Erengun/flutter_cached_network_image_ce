@@ -276,6 +276,8 @@ browser and are not counted.
 
 Intercept and modify HTTP requests, responses, and errors before they reach the cache layer.
 Useful for adding auth headers, logging, retrying, or short-circuiting with a synthetic response.
+Only available on native IO targets (Android, iOS, macOS, Linux, Windows); the web
+`DefaultCacheManager` has no `httpInterceptors` parameter.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';
@@ -332,8 +334,10 @@ final manager = DefaultCacheManager(
 `maxConcurrentRetries` keeps an image-heavy list from retrying every failed image at once when the
 network comes back. A retry holds its slot until its response arrives or it fails. A download stops
 retrying once its stream is canceled (for example, the image scrolled away) or the cache manager is
-disposed. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
-without retrying until that time has passed or a download of it succeeds. Pass `retryIf` to choose
+disposed. Set `ConnectionParameters.connectionTimeout` too, or a retry that hangs while connecting
+holds its slot until the OS gives up. With `resetAfter`, once a URL has used up its attempts, later downloads of it fail
+without retrying until that time has passed or a download of it succeeds. If an earlier interceptor
+rewrites the URL, only the time ends the wait. Pass `retryIf` to choose
 which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 
 ### Cache Interceptors

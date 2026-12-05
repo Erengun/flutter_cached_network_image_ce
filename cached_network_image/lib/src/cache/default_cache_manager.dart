@@ -335,6 +335,17 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     String? key,
     Map<String, String>? headers,
     bool withProgress = false,
+  }) =>
+      _getFileStream(url, key ?? url, headers, withProgress);
+
+  /// [getFileStream], where [abandoned] can also stop retries while the
+  /// stream still has a listener.
+  Stream<FileResponse> _getFileStream(
+    String url,
+    String key,
+    Map<String, String>? headers,
+    bool withProgress, {
+    bool Function()? abandoned,
   }) {
     final disposeCount = _disposeCount;
     var listenerCanceled = false;
@@ -344,10 +355,13 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     _pushFileToStream(
       controller,
       url,
-      key ?? url,
+      key,
       headers,
       withProgress,
-      () => !listenerCanceled && disposeCount == _disposeCount,
+      () =>
+          !listenerCanceled &&
+          !(abandoned?.call() ?? false) &&
+          disposeCount == _disposeCount,
     );
     return controller.stream;
   }
@@ -528,11 +542,16 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           case HttpErrorResolved(:final response):
             yield* _processResponse(url, key, withProgress, response);
             return;
-          case HttpErrorRetry(request: final retried, :final done):
+          case HttpErrorRetry(
+              request: final retried,
+              :final done,
+              :final error,
+              :final stackTrace
+            ):
             if (!retryAllowed()) {
               // Nobody wants this download any more: fail instead.
               done.complete();
-              Error.throwWithStackTrace(e, st);
+              Error.throwWithStackTrace(error, stackTrace);
             }
             request = retried;
             nextRetryDone = done;
@@ -1487,6 +1506,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     var runningResize = _runningResizes[resizedKey];
     if (runningResize == null) {
+      var abandoned = false;
       runningResize = _fetchedResizedFile(
         url,
         key,
@@ -1495,10 +1515,12 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         withProgress,
         maxWidth: maxWidth,
         maxHeight: maxHeight,
+        abandoned: () => abandoned,
       ).asBroadcastStream(
-        // Once the last listener leaves, cancel the download stream too, so
-        // it stops retrying. Later callers start a new resize.
-        onCancel: (subscription) => subscription.cancel(),
+        // Without listeners the download and resize still finish and are
+        // cached, but failed attempts are not retried.
+        onListen: (_) => abandoned = false,
+        onCancel: (_) => abandoned = true,
       );
       _runningResizes[resizedKey] = runningResize;
     }
@@ -1523,21 +1545,27 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     bool withProgress, {
     int? maxWidth,
     int? maxHeight,
-  }) {
-    // Not async*: a canceled generator waiting in `await for` cancels its
-    // source only at its next yield, so a download would keep retrying.
-    return getFileStream(
+    required bool Function() abandoned,
+  }) async* {
+    await for (final response in _getFileStream(
       url,
-      key: originalKey,
-      headers: headers,
-      withProgress: withProgress,
-    )
-        .where(
-            (response) => response is DownloadProgress || response is FileInfo)
-        .asyncMap((FileResponse response) {
-      if (response is! FileInfo) return response;
-      return _resizeImageFile(response, resizedKey, maxWidth, maxHeight);
-    });
+      originalKey,
+      headers,
+      withProgress,
+      abandoned: abandoned,
+    )) {
+      if (response is DownloadProgress) {
+        yield response;
+      }
+      if (response is FileInfo) {
+        yield await _resizeImageFile(
+          response,
+          resizedKey,
+          maxWidth,
+          maxHeight,
+        );
+      }
+    }
   }
 
   Future<FileInfo> _resizeImageFile(

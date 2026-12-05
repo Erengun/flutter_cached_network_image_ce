@@ -41,11 +41,15 @@ final class HttpErrorResolved extends HttpErrorOutcome {
 
 /// An interceptor asked to send [request] again.
 ///
-/// The caller completes [done] when the retried attempt settles.
+/// The caller completes [done] when the retried attempt settles. [error] is
+/// the error as the retrying interceptor saw it, for when the retry is
+/// refused.
 final class HttpErrorRetry extends HttpErrorOutcome {
-  HttpErrorRetry(this.request, this.done);
+  HttpErrorRetry(this.request, this.done, this.error, this.stackTrace);
   final HttpRequestData request;
   final Completer<void> done;
+  final Object error;
+  final StackTrace stackTrace;
 }
 
 // ── Cache hit chain ──────────────────────────────────────────────────────────
@@ -156,6 +160,8 @@ Future<HttpErrorOutcome> runOnErrorChain(
           HttpErrorRetry(
             HttpRequestData(url: retried.url, headers: Map.of(retried.headers)),
             done,
+            err,
+            st,
           ),
         );
         return done.future;

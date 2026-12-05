@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 
+import '../image_data.dart';
+
 // Minimal PNG bytes (1x1 transparent pixel)
 final _pngBytes = Uint8List.fromList([
   0x89,
@@ -539,6 +541,52 @@ void main() {
       expect(sends, 1);
     });
 
+    test('a canceled resize still finishes, and a new stream gets the file',
+        () async {
+      final mockClient = http_testing.MockClient((_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        return http.Response.bytes(kStaticWebpImage, 200);
+      });
+
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [_RetryingErrorInterceptor(maxRetries: 1)],
+      );
+      addTearDown(manager.dispose);
+
+      const url = 'https://example.com/resized-relisten.webp';
+      final first = manager
+          .getImageFile(url, maxWidth: 4)
+          .listen((_) {}, onError: (_) {});
+      // Cancel once the download is under way.
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await first.cancel();
+      final second = firstFileInfo(manager.getImageFile(url, maxWidth: 4));
+
+      expect(await second.timeout(const Duration(seconds: 5)), isA<FileInfo>());
+      expect(await manager.getFileFromCache('resized_w4_$url'), isNotNull);
+    });
+
+    test('a refused retry passes on the error the chain passed on', () async {
+      final mockClient = http_testing.MockClient((_) async {
+        throw http.ClientException('offline');
+      });
+
+      late DefaultCacheManager manager;
+      manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [
+          _ErrorMappingInterceptor(),
+          _DelayedRetryInterceptor(beforeRetry: () => manager.dispose()),
+        ],
+      );
+
+      await expectLater(
+        manager.getFileStream('https://example.com/retry-mapped.png').toList(),
+        throwsA(isA<_MappedError>()),
+      );
+    });
+
     test('downloads started after dispose can still retry', () async {
       var sends = 0;
       final mockClient = http_testing.MockClient((_) async {
@@ -778,4 +826,12 @@ class _DelayedRetryInterceptor extends HttpInterceptor {
       retrySettled.complete();
     }());
   }
+}
+
+class _MappedError implements Exception {}
+
+class _ErrorMappingInterceptor extends HttpInterceptor {
+  @override
+  void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) =>
+      handler.next(_MappedError(), stackTrace);
 }

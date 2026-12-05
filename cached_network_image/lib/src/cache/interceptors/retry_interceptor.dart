@@ -48,11 +48,14 @@ final class RetryInterceptor extends HttpInterceptor {
   final Duration retryDelay;
 
   /// How many retries may run at once across all downloads, or null for no
-  /// limit. A retry holds its slot until its response arrives or it fails.
+  /// limit. A retry holds its slot until its response arrives or it fails, so
+  /// set `ConnectionParameters.connectionTimeout` too, or a retry that hangs
+  /// while connecting holds its slot until the OS gives up.
   final int? maxConcurrentRetries;
 
   /// Once a URL uses up its attempts, later downloads of it fail without
   /// retrying until this much time has passed or a download of it succeeds.
+  /// If an earlier interceptor rewrites the URL, only the time ends the wait.
   /// Null means every download gets its own attempts.
   final Duration? resetAfter;
 

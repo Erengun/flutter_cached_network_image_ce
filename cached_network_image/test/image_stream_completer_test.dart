@@ -398,6 +398,150 @@ void main() {
     handle.dispose();
   });
 
+  testWidgets('An abandoned single frame is disposed with the completer',
+      (WidgetTester tester) async {
+    final codecStream = StreamController<Codec>();
+    final mockCodec = MockCodec();
+    mockCodec.frameCount = 1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    listener(ImageInfo image, bool synchronousCall) {}
+    final streamListener = ImageStreamListener(listener);
+    final handle = imageStream.keepAlive();
+    imageStream.addListener(streamListener);
+    codecStream.add(mockCodec);
+    await tester.idle();
+    expect(mockCodec.numFramesAsked, 1);
+
+    // The listener drops while the only frame is decoding, so the frame is
+    // retained for a listener that may return.
+    imageStream.removeListener(streamListener);
+    final frame = FakeFrameInfo(const Duration(milliseconds: 200), image20x10);
+    mockCodec.completeNextFrame(frame);
+    await tester.idle();
+    expect(frame.image.debugDisposed, false);
+
+    // No listener can return once the completer is disposed.
+    handle.dispose();
+    expect(frame.image.debugDisposed, true);
+    expect(mockCodec.numDisposals, 1);
+  });
+
+  testWidgets('A codec still decoding is released when the completer is gone',
+      (WidgetTester tester) async {
+    final codecStream = StreamController<Codec>();
+    final mockCodec = MockCodec();
+    mockCodec.frameCount = 1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    listener(ImageInfo image, bool synchronousCall) {}
+    final streamListener = ImageStreamListener(listener);
+    imageStream.addListener(streamListener);
+    codecStream.add(mockCodec);
+    await tester.idle();
+    expect(mockCodec.numFramesAsked, 1);
+
+    // Disposing mid-decode must leave the codec to its decode.
+    imageStream.removeListener(streamListener);
+    expect(mockCodec.disposed, false);
+
+    final frame = FakeFrameInfo(const Duration(milliseconds: 200), image20x10);
+    mockCodec.completeNextFrame(frame);
+    await tester.idle();
+    expect(frame.image.debugDisposed, true);
+    expect(mockCodec.numDisposals, 1);
+  });
+
+  testWidgets('A buffered codec is disposed with the completer',
+      (WidgetTester tester) async {
+    const frameDuration = Duration(milliseconds: 200);
+    final codecStream = StreamController<Codec>();
+    MockCodec animatedCodec() => MockCodec()
+      ..frameCount = 2
+      ..repetitionCount = -1;
+    final firstCodec = animatedCodec();
+    final bufferedCodec = animatedCodec();
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+    final streamListener = ImageStreamListener((ImageInfo _, bool __) {});
+
+    imageStream.addListener(streamListener);
+    codecStream.add(firstCodec);
+    await tester.idle();
+    firstCodec.completeNextFrame(FakeFrameInfo(frameDuration, image20x10));
+    await tester.idle();
+    await tester.pump();
+    final pendingFrame = FakeFrameInfo(frameDuration, image200x100);
+    firstCodec.completeNextFrame(pendingFrame);
+    await tester.idle();
+    // The second frame waits on a timer, so the next codec is buffered.
+    await tester.pump(const Duration(milliseconds: 50));
+    codecStream.add(bufferedCodec);
+    await tester.idle();
+    expect(bufferedCodec.numFramesAsked, 0);
+
+    imageStream.removeListener(streamListener);
+    expect(pendingFrame.image.debugDisposed, true);
+    expect(firstCodec.numDisposals, 1);
+    expect(bufferedCodec.numDisposals, 1);
+  });
+
+  testWidgets('A new codec is shown after a finite animation ends',
+      (WidgetTester tester) async {
+    const frameDuration = Duration(milliseconds: 200);
+    final codecStream = StreamController<Codec>();
+    final gifCodec = MockCodec()
+      ..frameCount = 2
+      ..repetitionCount = 0;
+    final refreshedCodec = MockCodec()..frameCount = 1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    final emittedImages = <ImageInfo>[];
+    final streamListener = ImageStreamListener(
+      (ImageInfo image, bool synchronousCall) => emittedImages.add(image),
+    );
+    final handle = imageStream.keepAlive();
+    imageStream.addListener(streamListener);
+
+    codecStream.add(gifCodec);
+    await tester.idle();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image20x10));
+    await tester.idle();
+    await tester.pump();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image200x100));
+    await tester.idle();
+    // The second frame waits on a timer, then plays the last loop out.
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(frameDuration);
+    expect(emittedImages, hasLength(2));
+    expect(gifCodec.numFramesAsked, 2);
+
+    // With the animation over, the refreshed codec must not be buffered behind
+    // a timer that will never fire again.
+    codecStream.add(refreshedCodec);
+    await tester.idle();
+    expect(refreshedCodec.numFramesAsked, 1);
+    final refreshedFrame = FakeFrameInfo(frameDuration, image50x50);
+    refreshedCodec.completeNextFrame(refreshedFrame);
+    await tester.idle();
+    expect(emittedImages, hasLength(3));
+    expect(emittedImages.last.image.isCloneOf(refreshedFrame.image), true);
+
+    imageStream.removeListener(streamListener);
+    handle.dispose();
+  });
+
   testWidgets('A retained single frame is shown instead of decoded again',
       (WidgetTester tester) async {
     final codecStream = StreamController<Codec>();

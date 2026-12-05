@@ -193,6 +193,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         if (_codec!.repetitionCount == -1 ||
             completedCycles <= _codec!.repetitionCount) {
           _decodeNextFrameAndSchedule();
+        } else {
+          // The last loop has ended and no later frame will switch to a
+          // buffered codec, so a timer left set here would hold back
+          // replacements.
+          _timer = null;
         }
       }
       return;
@@ -416,6 +421,19 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     _chunkSubscription?.onData(null);
     _chunkSubscription?.cancel();
     _chunkSubscription = null;
+
+    // No listener can return to the retained frame or the codecs now.
+    _nextFrame?.image.dispose();
+    _nextFrame = null;
+    _nextImageCodec?.dispose();
+    _nextImageCodec = null;
+    final codec = _codec;
+    _codec = null;
+    if (codec != null && !_decodingCodecs.contains(codec)) {
+      // A pending decode sees the codec is no longer current and disposes it
+      // when it returns.
+      codec.dispose();
+    }
   }
 }
 

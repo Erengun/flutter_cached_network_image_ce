@@ -33,11 +33,21 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         _scale = scale {
     codec.listen(
       (event) {
+        if (__disposed) {
+          // A codec that finishes loading after the image is gone has no one
+          // to show it to.
+          event.dispose();
+          return;
+        }
         if (_timer != null) {
           // A previously buffered codec was never decoded from; drop it.
           _nextImageCodec?.dispose();
           _nextImageCodec = event;
         } else {
+          // A codec still buffered here lost its timer when the last listener
+          // left. It is older than this one and must not be switched in later.
+          _nextImageCodec?.dispose();
+          _nextImageCodec = null;
           _handleCodecReady(event);
         }
       },
@@ -117,20 +127,25 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
 
   void _switchToNewCodec() {
     _timer = null;
-    _handleCodecReady(_nextImageCodec!);
+    // Clear the buffer first: a listener reached from the decode below can
+    // dispose the completer, which must not dispose this codec a second time.
+    final codec = _nextImageCodec!;
     _nextImageCodec = null;
+    _handleCodecReady(codec);
   }
 
   void _handleCodecReady(ui.Codec codec) {
     final previousCodec = _codec;
     _codec = codec;
     _framesEmitted = 0;
-    if (!animate) {
+    if (!animate || codec.frameCount == 1) {
       // A paused image has no cycle to keep in step with, so the incoming
       // codec's first frame is a first frame again. Leaving the outgoing
       // codec's timing in place would hold the replacement back for up to a
       // frame duration and arm a timer that nothing in the paused lifecycle
-      // ever clears, stranding every codec that follows.
+      // ever clears, stranding every codec that follows. A single-frame codec
+      // has no cycle either, and its retained frame is replayed through
+      // `_handleAppFrame`, which would otherwise wait out the old timing.
       _frameDuration = null;
       _shownTimestamp = null;
     }
@@ -146,6 +161,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
 
     if (hasListeners) {
       _decodeNextFrameAndSchedule();
+    } else {
+      // A frame retained for a departed listener belongs to the outgoing codec
+      // and must not be shown in place of the replacement.
+      _nextFrame?.image.dispose();
+      _nextFrame = null;
     }
   }
 
@@ -172,13 +192,32 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
       _lastAppFrameClock = clock.now();
       _emitFrame(ImageInfo(image: nextFrame.image.clone(), scale: _scale));
       nextFrame.image.dispose();
+      if (__disposed) {
+        // A listener removed itself from the emit callback and took the
+        // completer with it; the codecs are already released.
+        return;
+      }
       if (_framesEmitted % _codec!.frameCount == 0 && _nextImageCodec != null) {
         _switchToNewCodec();
+      } else if (_codec!.frameCount == 1) {
+        // A replayed single frame has nothing further to decode, whatever the
+        // codec's repetition count. No later frame will switch to a buffered
+        // codec either, so a timer left set here would hold back replacements.
+        // Its timing has no cycle to continue, so a replacement animation
+        // starts fresh instead of waiting out this frame's duration.
+        _timer = null;
+        _frameDuration = null;
+        _shownTimestamp = null;
       } else {
         final completedCycles = _framesEmitted ~/ _codec!.frameCount;
         if (_codec!.repetitionCount == -1 ||
             completedCycles <= _codec!.repetitionCount) {
           _decodeNextFrameAndSchedule();
+        } else {
+          // The last loop has ended and no later frame will switch to a
+          // buffered codec, so a timer left set here would hold back
+          // replacements.
+          _timer = null;
         }
       }
       return;
@@ -292,7 +331,12 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
         return;
       }
       if (frame == null) {
-        // The decode failed and was already reported.
+        // The decode failed and was already reported. Nothing further is
+        // scheduled, so a timer left set here would hold back replacements,
+        // and no cycle end will switch to a codec already buffered.
+        _timer?.cancel();
+        _timer = null;
+        if (_nextImageCodec != null) _switchToNewCodec();
         return;
       }
       final duration = _clampedDuration(frame);
@@ -317,9 +361,13 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
 
       // This is not an animated image, just return it and don't schedule more
       // frames.
-      _emitFrame(ImageInfo(image: _nextFrame!.image.clone(), scale: _scale));
-      _nextFrame!.image.dispose();
+      // Take the frame before `_emitFrame`, which notifies listeners
+      // synchronously: a listener that supplies a replacement codec from that
+      // callback would otherwise release the frame still being read here.
+      final singleFrame = _nextFrame!;
       _nextFrame = null;
+      _emitFrame(ImageInfo(image: singleFrame.image.clone(), scale: _scale));
+      singleFrame.image.dispose();
       return;
     }
     _scheduleAppFrame();
@@ -350,11 +398,13 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     // single shared <img> element that is cleared when the previous frame is
     // disposed.
     if (!hasListeners && _codec != null) {
-      if (!animate && _nextFrame != null) {
+      if (_nextFrame != null && (!animate || _codec!.frameCount == 1)) {
         // A frame decoded for the departed listener is still in hand. A
         // paused image shows that one rather than decoding again, which
         // would drop it and advance the codec past the frame the image is
-        // meant to stop on. An animating image keeps re-decoding, as its
+        // meant to stop on. A single-frame codec has no other frame, and
+        // asking it again after releasing this one fails with "Decoded image
+        // has been disposed". An animating image keeps re-decoding, as its
         // held frame is stale by the time a listener returns.
         _scheduleAppFrame();
       } else if (_framesEmitted == 0 || _codec!.frameCount > 1) {
@@ -396,6 +446,19 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     _chunkSubscription?.onData(null);
     _chunkSubscription?.cancel();
     _chunkSubscription = null;
+
+    // No listener can return to the retained frame or the codecs now.
+    _nextFrame?.image.dispose();
+    _nextFrame = null;
+    _nextImageCodec?.dispose();
+    _nextImageCodec = null;
+    final codec = _codec;
+    _codec = null;
+    if (codec != null && !_decodingCodecs.contains(codec)) {
+      // A pending decode sees the codec is no longer current and disposes it
+      // when it returns.
+      codec.dispose();
+    }
   }
 }
 

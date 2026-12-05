@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:cached_network_image_ce/cached_network_image.dart';
 import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
@@ -17,6 +19,16 @@ void main() {
     expect(manager.maxCacheSizeInBytes, 1024);
     expect(manager.cleanupOnInitialize, isFalse);
     expect(manager.startCleanup, isA<Future<void> Function()>());
+
+    await manager.dispose();
+  });
+
+  test('directory providers are accepted on every platform', () async {
+    Future<Directory> provider() async => Directory.systemTemp;
+    final manager = DefaultCacheManager(
+      cacheDirectoryProvider: provider,
+      metadataDirectoryProvider: provider,
+    );
 
     await manager.dispose();
   });

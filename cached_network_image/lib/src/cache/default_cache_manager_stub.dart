@@ -15,12 +15,13 @@ export 'cache_entry_metadata.dart';
 /// This is used as the fallback in the conditional import and should
 /// never actually be instantiated at runtime.
 class DefaultCacheManager extends CacheManager with ImageCacheManager {
-  /// Mirrors the IO and web constructors so the analyzer, which resolves the
-  /// conditional export to this stub, accepts every parameter.
+  /// Declares every parameter of the IO constructor so the analyzer, which
+  /// resolves the conditional export to this stub, accepts them.
   ///
-  /// IO only: [cacheDirectoryProvider], [metadataDirectoryProvider],
-  /// [httpInterceptors] and [cacheInterceptors]. The web [DefaultCacheManager]
-  /// does not declare them, so code passing them does not compile for web.
+  /// [httpInterceptors] and [cacheInterceptors] are IO only: the web
+  /// [DefaultCacheManager] does not declare them, so code passing them does
+  /// not compile for web. The web class accepts [cacheDirectoryProvider] and
+  /// [metadataDirectoryProvider] but ignores them.
   DefaultCacheManager({
     this.stalePeriod = const Duration(days: 7),
     this.maxNrOfCacheObjects = 200,

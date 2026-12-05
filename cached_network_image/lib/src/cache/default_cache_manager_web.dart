@@ -12,11 +12,13 @@ import 'package:hive_ce/hive.dart';
 import 'package:hive_ce/src/hive_impl.dart';
 import 'package:http/http.dart' as http;
 
+import 'cache_directory_provider.dart';
 import 'cache_entry_metadata.dart';
 import 'cleanup_coordinator.dart';
 import 'cleanup_strategy.dart';
 import 'shared_http_client.dart';
 
+export 'cache_directory_provider.dart';
 export 'cache_entry_metadata.dart';
 
 const _kMetaBoxName = 'cached_network_image_cache';
@@ -54,6 +56,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   ///   they can be evicted. Defaults to null (no byte limit).
   /// [cleanupOnInitialize] can defer cleanup until [startCleanup] is called.
   /// [httpClientFactory] allows injecting a custom HTTP client for testing.
+  /// [cacheDirectoryProvider] and [metadataDirectoryProvider] are accepted so
+  ///   the same call compiles on every platform. They are ignored on the web,
+  ///   where entries are stored in IndexedDB.
   /// [hiveInstance] allows injecting a pre-initialised Hive instance
   /// (useful for VM tests that need `Hive.init(path)` called first).
   DefaultCacheManager({
@@ -64,6 +69,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     this.cleanupOnInitialize = true,
     this.connectionParameters,
     http.Client Function()? httpClientFactory,
+    CacheDirectoryProvider? cacheDirectoryProvider,
+    CacheDirectoryProvider? metadataDirectoryProvider,
     @visibleForTesting HiveInterface? hiveInstance,
     CleanupStrategy? cleanupStrategy,
   })  : _httpClient = SharedHttpClient(httpClientFactory ?? http.Client.new),

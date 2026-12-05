@@ -6,61 +6,81 @@ import 'package:cached_network_image_ce/src/cache/default_cache_manager_stub.dar
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
-/// Named parameters of the `DefaultCacheManager({...})` constructor in
-/// [source], one per line as `dart format` writes them.
-Set<String> _constructorParams(String source) {
-  final lines = source.split('\n');
+/// IO constructor parameters the web [DefaultCacheManager] does not declare.
+const _ioOnlyParams = {'httpInterceptors', 'cacheInterceptors'};
+
+/// Named parameters of the `DefaultCacheManager({...})` constructor in the
+/// file at [path], as `dart format` writes them: one per line, a long one
+/// wrapped over several lines that end with the last one's comma.
+Set<String> _constructorParams(String path) {
+  final lines = File(path).readAsStringSync().split('\n');
   final start = lines.indexOf('  DefaultCacheManager({');
   expect(start, isNonNegative, reason: 'constructor header not found');
   final end = lines.indexWhere((line) => line.startsWith('  })'), start);
   expect(end, greaterThan(start), reason: 'constructor end not found');
-  return lines
-      .sublist(start + 1, end)
-      .map((line) => line.split('=').first.trim())
-      .where((param) => param.isNotEmpty && !param.startsWith('//'))
-      .map((param) => param.replaceAll(',', '').split(RegExp(r'[\s.]')).last)
-      .toSet();
+
+  final params = <String>{};
+  var param = '';
+  for (final line in lines.sublist(start + 1, end)) {
+    param += ' ${line.trim()}';
+    if (!param.endsWith(',')) continue;
+    final declaration = param.split('=').first.replaceAll(',', '').trim();
+    params.add(declaration.split(RegExp(r'[\s.]')).last);
+    param = '';
+  }
+  return params;
 }
+
+/// Reads the public configuration fields IO and web expose, so this file
+/// fails to compile if the stub drops one.
+List<Object?> _stubFields(stub.DefaultCacheManager manager) => [
+      manager.stalePeriod,
+      manager.maxNrOfCacheObjects,
+      manager.connectionParameters,
+    ];
 
 class _NoopCacheInterceptor extends CacheInterceptor {}
 
+Set<String> _ioParams() =>
+    _constructorParams('lib/src/cache/default_cache_manager.dart');
+
 void main() {
   test('stub constructor declares every IO constructor parameter', () {
-    final io = _constructorParams(
-      File('lib/src/cache/default_cache_manager.dart').readAsStringSync(),
-    );
-    final stubParams = _constructorParams(
-      File('lib/src/cache/default_cache_manager_stub.dart').readAsStringSync(),
-    );
+    final stubParams =
+        _constructorParams('lib/src/cache/default_cache_manager_stub.dart');
 
-    expect(io, contains('httpClientFactory'));
-    expect(stubParams, containsAll(io));
+    final ioParams = _ioParams();
+
+    expect(ioParams, contains('httpClientFactory'));
+    expect(stubParams, containsAll(ioParams));
+  });
+
+  test('web constructor declares every IO parameter except interceptors', () {
+    final webParams =
+        _constructorParams('lib/src/cache/default_cache_manager_web.dart');
+
+    final ioParams = _ioParams();
+
+    expect(ioParams, containsAll(_ioOnlyParams));
+    expect(webParams, containsAll(ioParams.difference(_ioOnlyParams)));
   });
 
   test('stub constructor accepts the public IO parameter types', () {
     const CacheDirectoryProvider provider = _tempDirectory;
 
     expect(
-      () => stub.DefaultCacheManager(
-        cleanupStrategy: const LruCleanupStrategy(),
-        httpClientFactory: http.Client.new,
-        cacheDirectoryProvider: provider,
-        metadataDirectoryProvider: _tempDirectory,
-        httpInterceptors: const <HttpInterceptor>[],
-        cacheInterceptors: [_NoopCacheInterceptor()],
+      () => _stubFields(
+        stub.DefaultCacheManager(
+          cleanupStrategy: const LruCleanupStrategy(),
+          httpClientFactory: http.Client.new,
+          cacheDirectoryProvider: provider,
+          metadataDirectoryProvider: _tempDirectory,
+          httpInterceptors: const <HttpInterceptor>[],
+          cacheInterceptors: [_NoopCacheInterceptor()],
+        ),
       ),
       throwsUnsupportedError,
     );
-  });
-
-  test('stub exposes the public IO configuration fields', () {
-    List<Object?> fields(stub.DefaultCacheManager manager) => [
-          manager.stalePeriod,
-          manager.maxNrOfCacheObjects,
-          manager.connectionParameters,
-        ];
-
-    expect(fields, isA<Function>());
   });
 }
 

@@ -32,6 +32,7 @@ const _kDefaultMaxAge = Duration(days: 30);
 const _kDefaultMaxCacheObjects = 200;
 const _kDefaultStalePeriod = Duration(days: 7);
 const _kOrphanFileGracePeriod = Duration(minutes: 5);
+const _kNoCacheDirName = 'cached_network_image_ce_nocache';
 const _kServedEntryGracePeriod = Duration(seconds: 30);
 
 /// Size at which recently served entries are swept for expired records.
@@ -62,6 +63,11 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// [maxNrOfCacheObjects] is the maximum before cleanup triggers.
   /// [maxIdleDuration] removes files that have not been accessed for that
   /// duration instead of removing files based on [CacheEntryMetadata.validTill].
+  /// [maxCacheSizeInBytes] caps the total size of cached files. When a store
+  ///   pushes the cache over it, entries are evicted in [cleanupStrategy]
+  ///   order. Entries handed to callers in the last 30 seconds are protected,
+  ///   so the cache can briefly exceed the limit until they can be evicted.
+  ///   Defaults to null (no byte limit).
   /// [cleanupOnInitialize] can defer cleanup until [startCleanup] is called.
   /// [httpClientFactory] allows injecting a custom HTTP client (useful for testing).
   /// [cacheDirectoryProvider] allows overriding where cache files are stored.
@@ -74,6 +80,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     this.stalePeriod = _kDefaultStalePeriod,
     this.maxNrOfCacheObjects = _kDefaultMaxCacheObjects,
     this.maxIdleDuration,
+    this.maxCacheSizeInBytes,
     this.cleanupOnInitialize = true,
     this.connectionParameters,
     http.Client Function()? httpClientFactory,
@@ -88,7 +95,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         _metadataDirectoryProvider = metadataDirectoryProvider,
         _httpInterceptors = httpInterceptors,
         _cacheInterceptors = cacheInterceptors,
-        _cleanupStrategy = cleanupStrategy ?? const TtlCleanupStrategy();
+        _cleanupStrategy = cleanupStrategy ?? const TtlCleanupStrategy(),
+        assert(maxCacheSizeInBytes == null || maxCacheSizeInBytes > 0);
 
   /// Duration before cached files are considered stale.
   final Duration stalePeriod;
@@ -101,6 +109,11 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// When null, cleanup keeps the legacy behavior of removing entries whose
   /// [CacheEntryMetadata.validTill] is in the past.
   final Duration? maxIdleDuration;
+
+  /// Maximum total size in bytes of cached files.
+  ///
+  /// When null (the default), the cache has no byte limit.
+  final int? maxCacheSizeInBytes;
 
   /// Whether cleanup is enabled during initialization.
   final bool cleanupOnInitialize;
@@ -136,6 +149,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   Box<Map>? _cacheBox;
   String? _cacheDir;
   int _metadataPathRevision = 0;
+
+  /// Memo of [_cachedBytes], cleared whenever metadata is written.
+  int? _cachedBytesTotal;
 
   final CleanupCoordinator _cleanup = CleanupCoordinator(
     servedEntryGracePeriod: _kServedEntryGracePeriod,
@@ -234,6 +250,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       _cacheBox = await _hive.openBox<Map>(_kBoxName, path: hivePath);
     }
     _metadataPathRevision++;
+    _cachedBytesTotal = null;
+    _cleanup.byteLimitEvictionEnabled = maxCacheSizeInBytes != null;
 
     if (cleanupOnInitialize) {
       unawaited(_scheduleCleanup());
@@ -559,6 +577,36 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
     }
 
+    if (_exceedsByteLimit(receivedBytes)) {
+      final File file;
+      try {
+        file = await _deliverUncached(
+          sanitizedKey,
+          relativePath,
+          (deliveryPath) async {
+            try {
+              await tempFile.rename(deliveryPath);
+            } on io.FileSystemException catch (_) {
+              // The no-cache directory may be on another file system.
+              await tempFile.copy(deliveryPath);
+            }
+            // A move, and a copy on some platforms, keep the last write
+            // time, but pruning must age the delivery from now.
+            await io.File(deliveryPath).setLastModified(clock.now());
+          },
+        );
+      } finally {
+        try {
+          if (await tempFile.exists()) await tempFile.delete();
+        } finally {
+          releaseTempPath();
+        }
+      }
+      yield FileInfo(
+          file, FileSource.Online, clock.now().add(stalePeriod), url);
+      return;
+    }
+
     final releaseStore = await _cleanup.beginStore(
       sanitizedKey,
       path: relativePath,
@@ -641,9 +689,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       } else {
         // Interceptor rejected storage: copy to a temp file for this delivery,
         // then delete the cache-directory copy so nothing is orphaned there.
-        final tempPath =
-            '${io.Directory.systemTemp.path}/${path.basename(filePath)}'
-            '.${DateTime.now().microsecondsSinceEpoch}.nocache';
+        final tempPath = await _noCachePath(path.basename(filePath));
         await io.File(filePath).copy(tempPath);
         final f = io.File(filePath);
         if (await f.exists()) await f.delete();
@@ -689,7 +735,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     final file = io.File(filePath);
     if (!file.existsSync()) {
       // Metadata exists but file is missing, clean up
-      await _cacheBox!.delete(sanitizedKey);
+      await _deleteMetadata(_cacheBox!, sanitizedKey);
       _metadataPathRevision++;
       return null;
     }
@@ -759,6 +805,13 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     key ??= url;
     final sanitizedKey = _sanitizeBoxKey(key);
     final relativePath = _generateRelativePath(key, fileExtension);
+    if (_exceedsByteLimit(fileBytes.length)) {
+      return _deliverUncached(
+        sanitizedKey,
+        relativePath,
+        (deliveryPath) => io.File(deliveryPath).writeAsBytes(fileBytes),
+      );
+    }
     final releaseStore = await _cleanup.beginStore(
       sanitizedKey,
       path: relativePath,
@@ -812,11 +865,28 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     // Hive exposes pending metadata and can restore the previous map on error.
     _metadataPathRevision++;
+    _cachedBytesTotal = null;
     try {
       await box.put(key, metadata.toMap());
     } finally {
       _metadataPathRevision++;
+      _cachedBytesTotal = null;
       releasePreviousPath?.call();
+    }
+  }
+
+  /// Deletes the metadata for [key], keeping [_cachedBytesTotal] current
+  /// without a rescan. Hive hides the entry as soon as the delete starts.
+  Future<void> _deleteMetadata(Box<Map> box, String key) async {
+    final total = _cachedBytesTotal;
+    final length = box.get(key)?['length'] as int? ?? 0;
+    final deletion = box.delete(key);
+    _cachedBytesTotal = total == null ? null : total - length;
+    try {
+      await deletion;
+    } on Object catch (_) {
+      _cachedBytesTotal = null;
+      rethrow;
     }
   }
 
@@ -825,18 +895,102 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     await _ensureInitialized();
 
     final sanitizedKey = _sanitizeBoxKey(key);
-    final box = _cacheBox!;
     final releaseRemoval = await _cleanup.beginStore(sanitizedKey);
     try {
-      final raw = box.get(sanitizedKey);
-      if (raw == null) return;
-      final metadata = CacheEntryMetadata.fromMap(raw);
+      await _deleteEntry(sanitizedKey);
+    } finally {
+      releaseRemoval();
+      _scheduleCapacityCleanup();
+    }
+  }
+
+  /// Deletes the file and metadata stored for [sanitizedKey]. Callers must
+  /// hold the store lease for the key.
+  ///
+  /// Leaves the entry alone while a concurrent store holds its path: that
+  /// store replaces the entry itself.
+  Future<void> _deleteEntry(String sanitizedKey) async {
+    final box = _cacheBox!;
+    final raw = box.get(sanitizedKey);
+    if (raw == null) return;
+    final metadata = CacheEntryMetadata.fromMap(raw);
+    final releasePathDeletion =
+        _cleanup.beginPathDeletion(metadata.relativePath);
+    if (releasePathDeletion == null) return;
+    try {
       final file = io.File(_cacheFilePath(metadata.relativePath));
       if (await file.exists()) {
         await file.delete();
       }
-      await box.delete(sanitizedKey);
+      await _deleteMetadata(box, sanitizedKey);
       _metadataPathRevision++;
+    } finally {
+      releasePathDeletion();
+    }
+  }
+
+  static int _noCacheSequence = 0;
+
+  /// When [_noCachePath] last pruned the no-cache directory.
+  DateTime? _lastNoCachePrune;
+
+  /// Directory outside the cache for files delivered but not cached,
+  /// namespaced by this manager's cache directory. Full sweeps and
+  /// [_noCachePath] delete its stale files and [emptyCache] clears it.
+  io.Directory get _noCacheDirectory => io.Directory(path.join(
+        io.Directory.systemTemp.path,
+        _kNoCacheDirName,
+        sha256.convert(utf8.encode(_cacheDir!)).toString().substring(0, 16),
+      ));
+
+  /// Creates the no-cache directory and returns a unique path in it for a
+  /// file that is delivered to the caller but not cached. The extension of
+  /// [fileName] is kept so the delivered file can still be resized.
+  ///
+  /// At most once per [_kOrphanFileGracePeriod], first deletes stale files
+  /// there, so repeated deliveries within a session do not pile up.
+  Future<String> _noCachePath(String fileName) async {
+    final directory = await _noCacheDirectory.create(recursive: true);
+    final now = clock.now();
+    final lastPrune = _lastNoCachePrune;
+    if (lastPrune == null ||
+        now.difference(lastPrune) >= _kOrphanFileGracePeriod) {
+      _lastNoCachePrune = now;
+      await _deleteNoCacheFiles(olderThan: now);
+    }
+    return path.join(
+      directory.path,
+      '${path.basenameWithoutExtension(fileName)}'
+      '_${DateTime.now().microsecondsSinceEpoch}_${_noCacheSequence++}'
+      '${path.extension(fileName)}',
+    );
+  }
+
+  /// Delivers an entry larger than [maxCacheSizeInBytes] without caching it.
+  ///
+  /// [write] creates the file at a [_noCachePath]. Any entry already cached
+  /// for [sanitizedKey] is removed, so the oversized response replaces it,
+  /// unless a concurrent store is replacing it (see [_deleteEntry]).
+  Future<File> _deliverUncached(
+    String sanitizedKey,
+    String fileName,
+    Future<void> Function(String deliveryPath) write,
+  ) async {
+    final releaseRemoval = await _cleanup.beginStore(sanitizedKey);
+    try {
+      final deliveryPath = await _noCachePath(fileName);
+      try {
+        await write(deliveryPath);
+        await _deleteEntry(sanitizedKey);
+      } on Object catch (_) {
+        try {
+          await io.File(deliveryPath).delete();
+        } on Object catch (_) {
+          // The write may not have created the file.
+        }
+        rethrow;
+      }
+      return const LocalFileSystem().file(deliveryPath);
     } finally {
       releaseRemoval();
       _scheduleCapacityCleanup();
@@ -859,8 +1013,42 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       }
     }
 
+    _cachedBytesTotal = null;
     await _cacheBox!.clear();
+    _cachedBytesTotal = null;
     _metadataPathRevision++;
+    await _deleteNoCacheFiles();
+  }
+
+  /// Deletes files in the no-cache directory, or only those last modified
+  /// at least [_kOrphanFileGracePeriod] before [olderThan] when given.
+  Future<void> _deleteNoCacheFiles({DateTime? olderThan}) async {
+    try {
+      final directory = _noCacheDirectory;
+      if (!await directory.exists()) return;
+      await for (final entity in directory.list()) {
+        if (entity is! io.File) continue;
+        try {
+          if (olderThan != null) {
+            final stat = await entity.stat();
+            if (olderThan.difference(stat.modified) < _kOrphanFileGracePeriod) {
+              continue;
+            }
+          }
+          await entity.delete();
+        } on Object catch (e) {
+          cacheLogger.log(
+            'CacheManager: Error deleting uncached file ${entity.path}: $e',
+            CacheManagerLogLevel.warning,
+          );
+        }
+      }
+    } on Object catch (e) {
+      cacheLogger.log(
+        'CacheManager: Error listing uncached files: $e',
+        CacheManagerLogLevel.warning,
+      );
+    }
   }
 
   /// Returns the total size in bytes of the images stored in the disk cache.
@@ -894,6 +1082,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   @override
   Future<void> dispose() async {
     _cleanup.capacityCleanupEnabled = false;
+    _cleanup.beginDispose();
     _cleanup.cancelCapacityRetry();
     final inFlightInit = _initCompleter;
     if (inFlightInit != null) {
@@ -931,6 +1120,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
 
     _cacheBox = null;
     _cacheDir = null;
+    _cachedBytesTotal = null;
     _initCompleter = null;
     _cleanup.reset();
   }
@@ -962,18 +1152,96 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     );
   }
 
+  /// Only a store above [maxNrOfCacheObjects] needs the full sweep; byte
+  /// overflow alone is handled by the lighter byte pass.
   void _scheduleCapacityCleanup() {
-    if (_cleanup.capacityCleanupEnabled && _isOverCapacity()) {
+    if (_cleanup.capacityCleanupEnabled && _isOverCount()) {
       unawaited(_scheduleCleanup(capacity: true));
+    } else if (_cleanup.byteLimitEvictionEnabled && _isOverByteLimit()) {
+      unawaited(_scheduleByteLimitEviction());
     }
   }
 
-  bool _isOverCapacity() {
+  /// Retries capacity eviction once protected entries become evictable,
+  /// choosing the pass the same way as [_scheduleCapacityCleanup].
+  Future<void> _retryCapacityCleanup() =>
+      _cleanup.capacityCleanupEnabled && _isOverCount()
+          ? _scheduleCleanup(capacity: true)
+          : _scheduleByteLimitEviction();
+
+  /// Does nothing once [dispose] has started.
+  Future<void> _scheduleByteLimitEviction() {
+    if (!_cleanup.byteLimitEvictionEnabled) return Future<void>.value();
+    return _cleanup.schedule(
+      _evictOverByteLimit,
+      _isOverByteLimit,
+      capacity: true,
+      fullSweep: false,
+    );
+  }
+
+  /// The byte part stays off once [dispose] has started, so full sweeps and
+  /// their reruns stop evicting by bytes too.
+  bool _isOverCapacity() =>
+      _isOverCount() ||
+      (_cleanup.byteLimitEvictionEnabled && _isOverByteLimit());
+
+  bool _isOverCount() {
     final box = _cacheBox;
     try {
       return box != null && box.isOpen && box.length > maxNrOfCacheObjects;
     } on Object catch (_) {
       return false;
+    }
+  }
+
+  bool _exceedsByteLimit(int length) {
+    final limit = maxCacheSizeInBytes;
+    return limit != null && length > limit;
+  }
+
+  bool _isOverByteLimit() {
+    final limit = maxCacheSizeInBytes;
+    if (limit == null) return false;
+    try {
+      return _cachedBytes() > limit;
+    } on Object catch (_) {
+      return false;
+    }
+  }
+
+  /// Sum of the stored lengths of all entries. Entries without a length
+  /// count as zero bytes.
+  int _cachedBytes() {
+    final box = _cacheBox;
+    if (box == null || !box.isOpen) return 0;
+    return _cachedBytesTotal ??= box.values.fold<int>(
+      0,
+      (total, raw) => total + (raw['length'] as int? ?? 0),
+    );
+  }
+
+  /// Evicts entries in strategy order until the cache fits the byte limit.
+  ///
+  /// Unlike [_cleanupOldFiles], this skips the expiry and orphan sweep and
+  /// does not enforce [maxNrOfCacheObjects].
+  Future<void> _evictOverByteLimit() async {
+    // A pass queued behind another may start after dispose has begun.
+    if (!_cleanup.byteLimitEvictionEnabled) return;
+    try {
+      _cleanup.pruneRecentlyServed(clock.now());
+      await _cleanup.evictOverCapacity(
+        now: clock.now,
+        isOverCapacity: _isOverByteLimit,
+        candidates: () => _cleanupStrategy.sortForEviction(_snapshotEntries()),
+        evict: _evictEntry,
+        retry: _retryCapacityCleanup,
+      );
+    } on Object catch (e) {
+      cacheLogger.log(
+        'CacheManager: Error during byte limit eviction: $e',
+        CacheManagerLogLevel.warning,
+      );
     }
   }
 
@@ -996,6 +1264,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         pathSnapshotRevision,
         now,
       );
+      await _deleteNoCacheFiles(olderThan: now);
 
       // Remove expired entries
       for (final entry in entries) {
@@ -1009,7 +1278,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         isOverCapacity: _isOverCapacity,
         candidates: () => _cleanupStrategy.sortForEviction(_snapshotEntries()),
         evict: _evictEntry,
-        retry: () => _scheduleCleanup(capacity: true),
+        retry: _retryCapacityCleanup,
       );
     } on Object catch (e) {
       cacheLogger.log(
@@ -1046,7 +1315,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       if (await file.exists()) {
         await file.delete();
       }
-      await box.delete(entry.key);
+      await _deleteMetadata(box, entry.key);
       _metadataPathRevision++;
       return CacheEvictionResult.removed;
     } finally {

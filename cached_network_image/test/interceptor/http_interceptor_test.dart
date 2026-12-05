@@ -492,6 +492,53 @@ void main() {
       expect(sends, 1);
     });
 
+    test('does not resend when dispose came before the download started',
+        () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((_) async {
+        sends++;
+        throw http.ClientException('offline');
+      });
+
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [_RetryingErrorInterceptor(maxRetries: 1)],
+      );
+
+      final stream =
+          manager.getFileStream('https://example.com/retry-early-dispose.png');
+      final disposing = manager.dispose(); // while still initializing
+
+      await expectLater(stream.toList(), throwsA(isA<http.ClientException>()));
+      await disposing;
+      expect(sends, 1);
+    });
+
+    test('does not resend once a resized image stream is canceled', () async {
+      var sends = 0;
+      final mockClient = http_testing.MockClient((_) async {
+        sends++;
+        throw http.ClientException('offline');
+      });
+
+      late StreamSubscription<FileResponse> subscription;
+      final interceptor = _DelayedRetryInterceptor(
+        beforeRetry: () => subscription.cancel(),
+      );
+      final manager = DefaultCacheManager(
+        httpClientFactory: () => mockClient,
+        httpInterceptors: [interceptor],
+      );
+      addTearDown(manager.dispose);
+
+      subscription = manager
+          .getImageFile('https://example.com/retry-resized.png', maxWidth: 10)
+          .listen((_) {}, onError: (_) {});
+      await interceptor.retrySettled.future.timeout(const Duration(seconds: 5));
+
+      expect(sends, 1);
+    });
+
     test('downloads started after dispose can still retry', () async {
       var sends = 0;
       final mockClient = http_testing.MockClient((_) async {

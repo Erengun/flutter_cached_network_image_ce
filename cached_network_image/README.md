@@ -296,8 +296,8 @@ final manager = DefaultCacheManager(
 );
 ```
 
-Each hook must call exactly one of `handler.next`, `handler.resolve`, or `handler.reject`.
-Failing to call any will stall the pipeline permanently.
+Each hook must call exactly one of `handler.next`, `handler.resolve`, or `handler.reject`; `onError`
+may call `handler.retry()` instead. Failing to call any will stall the pipeline permanently.
 
 | Hook | Trigger | Handler methods |
 | :--- | :--- | :--- |
@@ -308,6 +308,9 @@ Failing to call any will stall the pipeline permanently.
 In `onError`, `handler.request`, `handler.originalUrl` and `handler.retryCount` describe the failed
 attempt. `handler.retry()` sends the request again; a new failure comes back to `onError` with
 `retryCount` one higher.
+
+Failures while reading or storing a synthetic response, one passed to `resolve` in `onRequest` or
+`onError`, do not reach `onError`; they go to the caller.
 
 #### Retrying failed downloads
 

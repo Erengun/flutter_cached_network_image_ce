@@ -1,4 +1,4 @@
-// Reads source files and uses CacheInterceptor, which web does not export.
+// Reads the managers' source files.
 @TestOn('vm')
 library;
 
@@ -9,9 +9,6 @@ import 'package:cached_network_image_ce/src/cache/default_cache_manager_stub.dar
     as stub;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
-
-/// IO constructor parameters the web [DefaultCacheManager] does not declare.
-const _ioOnlyParams = {'cacheInterceptors'};
 
 /// Named parameters of the `DefaultCacheManager({...})` constructor in the
 /// file at [path], as `dart format` writes them: one per line, a long one
@@ -59,15 +56,11 @@ void main() {
     expect(stubParams, containsAll(ioParams));
   });
 
-  test('web constructor declares every IO parameter except cacheInterceptors',
-      () {
+  test('web constructor declares every IO constructor parameter', () {
     final webParams =
         _constructorParams('lib/src/cache/default_cache_manager_web.dart');
 
-    final ioParams = _ioParams();
-
-    expect(ioParams, containsAll(_ioOnlyParams));
-    expect(webParams, containsAll(ioParams.difference(_ioOnlyParams)));
+    expect(webParams, containsAll(_ioParams()));
   });
 
   test('stub constructor accepts the public IO parameter types', () {

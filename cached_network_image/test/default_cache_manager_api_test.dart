@@ -53,6 +53,32 @@ void main() {
     expect(await file.file.readAsBytes(), [1, 2, 3]);
   }, skip: !kIsWeb); // IO is covered by test/interceptor/.
 
+  test('cache interceptors run on web', () async {
+    var sends = 0;
+    final manager = DefaultCacheManager(
+      httpClientFactory: () => http_testing.MockClient((_) async {
+        sends++;
+        return http.Response.bytes([1, 2, 3], 200);
+      }),
+      cacheInterceptors: [_RejectingStoreInterceptor()],
+    );
+    addTearDown(() async {
+      try {
+        await manager.emptyCache();
+      } finally {
+        await manager.dispose();
+      }
+    });
+
+    const url = 'https://example.com/cache-interceptor-api.png';
+    for (var i = 0; i < 2; i++) {
+      await manager.getFileStream(url).firstWhere((r) => r is FileInfo);
+    }
+
+    // onStore rejected the first download, so the second one is a miss.
+    expect(sends, 2);
+  }, skip: !kIsWeb); // IO is covered by test/interceptor/.
+
   test('directory providers are accepted on every platform', () async {
     Future<Directory> provider() async => Directory.systemTemp;
     final manager = DefaultCacheManager(
@@ -102,4 +128,10 @@ void main() {
     expect(await replacement!.file.readAsBytes(), [2, 3]);
     expect(await manager.getCacheSize(), 2);
   }, skip: !kIsWeb);
+}
+
+class _RejectingStoreInterceptor extends CacheInterceptor {
+  @override
+  void onStore(CacheStoreData data, CacheStoreHandler handler) =>
+      handler.reject();
 }

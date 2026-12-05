@@ -10,6 +10,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 
+import '../support/web_cache_manager.dart';
+
 // Minimal PNG bytes (1x1 transparent pixel)
 final _pngBytes = Uint8List.fromList([
   0x89,
@@ -90,6 +92,23 @@ const _storeUrl1 = 'https://example.com/cache_store_1.png';
 const _storeUrl2 = 'https://example.com/cache_store_2.png';
 const _storeUrl3 = 'https://example.com/cache_store_3.png';
 
+typedef _ManagerFactory = ImageCacheManager Function({
+  required http.Client Function() httpClientFactory,
+  List<CacheInterceptor> cacheInterceptors,
+  io.Directory? directory,
+});
+
+ImageCacheManager _ioManager({
+  required http.Client Function() httpClientFactory,
+  List<CacheInterceptor> cacheInterceptors = const [],
+  io.Directory? directory,
+}) =>
+    DefaultCacheManager(
+      httpClientFactory: httpClientFactory,
+      cacheInterceptors: cacheInterceptors,
+      cacheDirectoryProvider: directory == null ? null : () async => directory,
+    );
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -129,231 +148,245 @@ void main() {
     throw StateError('No FileInfo in stream');
   }
 
-  group('onHit interceptor', () {
-    test('resolve() with modified FileInfo — modified FileInfo returned',
-        () async {
-      final mockClient = http_testing.MockClient((request) async {
-        return http.Response.bytes(_pngBytes, 200);
+  for (final (platform, createManager) in <(String, _ManagerFactory)>[
+    ('IO', _ioManager),
+    ('web', webCacheManagerOnVm),
+  ]) {
+    group(platform, () {
+      group('onHit interceptor', () {
+        test('resolve() with modified FileInfo — modified FileInfo returned',
+            () async {
+          final mockClient = http_testing.MockClient((request) async {
+            return http.Response.bytes(_pngBytes, 200);
+          });
+
+          final modifiedFile =
+              const LocalFileSystem().file('/synthetic/modified.png');
+          final modifiedValidTill =
+              DateTime.now().add(const Duration(days: 999));
+          final modifiedFileInfo = FileInfo(
+            modifiedFile,
+            FileSource.Cache,
+            modifiedValidTill,
+            _hitUrl1,
+          );
+
+          final interceptor = _ResolvingHitInterceptor(modifiedFileInfo);
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            cacheInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
+
+          // First fetch: cache miss — onHit not called, file is downloaded and stored.
+          await firstFileInfo(manager.getFileStream(_hitUrl1));
+
+          // Second fetch: cache hit — onHit fires and resolves with modified FileInfo.
+          final result = await firstFileInfo(manager.getFileStream(_hitUrl1));
+
+          expect(result.validTill, modifiedValidTill);
+          expect(result.originalUrl, _hitUrl1);
+        });
+
+        test('reject() — re-download is triggered (HTTP called twice)',
+            () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(_pngBytes, 200);
+          });
+
+          final interceptor = _RejectingHitInterceptor();
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            cacheInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
+
+          // First fetch: miss → download (callCount = 1).
+          await firstFileInfo(manager.getFileStream(_hitUrl2));
+          expect(callCount, 1);
+
+          // Second fetch: hit → interceptor rejects → treated as miss → re-download.
+          await firstFileInfo(manager.getFileStream(_hitUrl2));
+          expect(callCount, 2);
+        });
       });
 
-      final modifiedFile =
-          const LocalFileSystem().file('/synthetic/modified.png');
-      final modifiedValidTill = DateTime.now().add(const Duration(days: 999));
-      final modifiedFileInfo = FileInfo(
-        modifiedFile,
-        FileSource.Cache,
-        modifiedValidTill,
-        _hitUrl1,
-      );
+      group('onMiss interceptor', () {
+        test('resolve() with synthetic FileInfo — no HTTP call made', () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(_pngBytes, 200);
+          });
 
-      final interceptor = _ResolvingHitInterceptor(modifiedFileInfo);
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
+          // Create a real file so callers don't blow up if they read it.
+          final syntheticFilePath =
+              '${testTempDir.path}/synthetic_miss_file.png';
+          await io.File(syntheticFilePath).writeAsBytes(_pngBytes);
+          final syntheticFile = const LocalFileSystem().file(syntheticFilePath);
+          final syntheticValidTill =
+              DateTime.now().add(const Duration(days: 1));
+          final syntheticFileInfo = FileInfo(
+            syntheticFile,
+            FileSource.Cache,
+            syntheticValidTill,
+            _missUrl1,
+          );
 
-      // First fetch: cache miss — onHit not called, file is downloaded and stored.
-      await firstFileInfo(manager.getFileStream(_hitUrl1));
+          final interceptor = _ResolvingMissInterceptor(syntheticFileInfo);
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            cacheInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
 
-      // Second fetch: cache hit — onHit fires and resolves with modified FileInfo.
-      final result = await firstFileInfo(manager.getFileStream(_hitUrl1));
+          final result = await firstFileInfo(manager.getFileStream(_missUrl1));
 
-      expect(result.validTill, modifiedValidTill);
-      expect(result.originalUrl, _hitUrl1);
-    });
-
-    test('reject() — re-download is triggered (HTTP called twice)', () async {
-      var callCount = 0;
-      final mockClient = http_testing.MockClient((request) async {
-        callCount++;
-        return http.Response.bytes(_pngBytes, 200);
+          expect(callCount, 0);
+          expect(result.validTill, syntheticValidTill);
+          expect(result.originalUrl, _missUrl1);
+        });
       });
 
-      final interceptor = _RejectingHitInterceptor();
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
+      group('onStore interceptor', () {
+        test(
+            'reject() — Hive metadata not written, subsequent lookup is a miss',
+            () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(_pngBytes, 200);
+          });
 
-      // First fetch: miss → download (callCount = 1).
-      await firstFileInfo(manager.getFileStream(_hitUrl2));
-      expect(callCount, 1);
+          final interceptor = _RejectingStoreInterceptor();
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            cacheInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
 
-      // Second fetch: hit → interceptor rejects → treated as miss → re-download.
-      await firstFileInfo(manager.getFileStream(_hitUrl2));
-      expect(callCount, 2);
-    });
-  });
+          // First fetch: downloaded successfully, but metadata not written to Hive.
+          await firstFileInfo(manager.getFileStream(_storeUrl1));
+          expect(callCount, 1);
 
-  group('onMiss interceptor', () {
-    test('resolve() with synthetic FileInfo — no HTTP call made', () async {
-      var callCount = 0;
-      final mockClient = http_testing.MockClient((request) async {
-        callCount++;
-        return http.Response.bytes(_pngBytes, 200);
+          // Second fetch: getFileFromCache returns null (no metadata) → miss → re-download.
+          await firstFileInfo(manager.getFileStream(_storeUrl1));
+          expect(callCount, 2);
+        });
+
+        test(
+            'next() (default) — metadata is written, second fetch is a hit (1 HTTP call)',
+            () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(_pngBytes, 200);
+          });
+
+          // No cache interceptors — default onStore behaviour allows storage.
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+          );
+          addTearDown(manager.dispose);
+
+          await firstFileInfo(manager.getFileStream(_storeUrl2));
+          expect(callCount, 1);
+
+          // Second fetch hits the cache — no additional HTTP call.
+          await firstFileInfo(manager.getFileStream(_storeUrl2));
+          expect(callCount, 1);
+        });
+
+        test('reject() removes disk file — no orphaned image file on disk',
+            skip: platform == 'web' ? 'no file system on web' : false,
+            () async {
+          final mockClient = http_testing.MockClient((request) async {
+            return http.Response.bytes(_pngBytes, 200);
+          });
+
+          final interceptor = _RejectingStoreInterceptor();
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            directory: testTempDir,
+            cacheInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
+
+          await firstFileInfo(manager.getFileStream(_storeUrl3));
+
+          // Derive the expected file path using the same formula as DefaultCacheManager.
+          final keyHash = _storeUrl3.hashCode.toUnsigned(32).toRadixString(16);
+          final expectedFile = io.File(
+            '${testTempDir.path}/cached_network_image_ce/$keyHash.png',
+          );
+          expect(await expectedFile.exists(), isFalse,
+              reason: 'onStore reject() must delete the written file');
+        });
       });
 
-      // Create a real file so callers don't blow up if they read it.
-      final syntheticFilePath = '${testTempDir.path}/synthetic_miss_file.png';
-      await io.File(syntheticFilePath).writeAsBytes(_pngBytes);
-      final syntheticFile = const LocalFileSystem().file(syntheticFilePath);
-      final syntheticValidTill = DateTime.now().add(const Duration(days: 1));
-      final syntheticFileInfo = FileInfo(
-        syntheticFile,
-        FileSource.Cache,
-        syntheticValidTill,
-        _missUrl1,
-      );
+      group('onHit reject + onMiss resolve interaction', () {
+        test(
+            'onHit reject() triggers onMiss chain — miss interceptor wins over re-download',
+            () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(_pngBytes, 200);
+          });
 
-      final interceptor = _ResolvingMissInterceptor(syntheticFileInfo);
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
+          // Populate cache for _hitRejectMissUrl.
+          final setupManager = createManager(
+            httpClientFactory: () => mockClient,
+            directory: testTempDir,
+          );
+          await firstFileInfo(setupManager.getFileStream(_hitRejectMissUrl));
+          await setupManager.dispose();
+          callCount = 0; // reset after initial download
 
-      final result = await firstFileInfo(manager.getFileStream(_missUrl1));
+          // Create a synthetic file the miss interceptor will return.
+          final syntheticFilePath =
+              '${testTempDir.path}/synthetic_hit_reject_miss.png';
+          await io.File(syntheticFilePath).writeAsBytes(_pngBytes);
+          final syntheticFile = const LocalFileSystem().file(syntheticFilePath);
+          final syntheticValidTill =
+              DateTime.now().add(const Duration(days: 7));
+          final syntheticFileInfo = FileInfo(
+            syntheticFile,
+            FileSource.Cache,
+            syntheticValidTill,
+            _hitRejectMissUrl,
+          );
 
-      expect(callCount, 0);
-      expect(result.validTill, syntheticValidTill);
-      expect(result.originalUrl, _missUrl1);
-    });
-  });
+          var onHitWasCalled = false;
+          final rejectingHit = _TrackingRejectingHitInterceptor(
+            onCalled: () => onHitWasCalled = true,
+          );
+          final resolvingMiss = _ResolvingMissInterceptor(syntheticFileInfo);
 
-  group('onStore interceptor', () {
-    test('reject() — Hive metadata not written, subsequent lookup is a miss',
-        () async {
-      var callCount = 0;
-      final mockClient = http_testing.MockClient((request) async {
-        callCount++;
-        return http.Response.bytes(_pngBytes, 200);
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            directory: testTempDir,
+            cacheInterceptors: [rejectingHit, resolvingMiss],
+          );
+          addTearDown(manager.dispose);
+
+          final result =
+              await firstFileInfo(manager.getFileStream(_hitRejectMissUrl));
+
+          // onHit fired (proves the hit path was reached, not just a plain miss).
+          expect(onHitWasCalled, isTrue,
+              reason: 'onHit must have fired for a cached URL');
+          // Miss interceptor resolved → no HTTP call.
+          expect(callCount, equals(0),
+              reason: 'miss interceptor resolved, so no re-download expected');
+          // Got the synthetic FileInfo.
+          expect(result.file.path, equals(syntheticFile.path));
+        });
       });
-
-      final interceptor = _RejectingStoreInterceptor();
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
-
-      // First fetch: downloaded successfully, but metadata not written to Hive.
-      await firstFileInfo(manager.getFileStream(_storeUrl1));
-      expect(callCount, 1);
-
-      // Second fetch: getFileFromCache returns null (no metadata) → miss → re-download.
-      await firstFileInfo(manager.getFileStream(_storeUrl1));
-      expect(callCount, 2);
     });
-
-    test(
-        'next() (default) — metadata is written, second fetch is a hit (1 HTTP call)',
-        () async {
-      var callCount = 0;
-      final mockClient = http_testing.MockClient((request) async {
-        callCount++;
-        return http.Response.bytes(_pngBytes, 200);
-      });
-
-      // No cache interceptors — default onStore behaviour allows storage.
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-      );
-      addTearDown(manager.dispose);
-
-      await firstFileInfo(manager.getFileStream(_storeUrl2));
-      expect(callCount, 1);
-
-      // Second fetch hits the cache — no additional HTTP call.
-      await firstFileInfo(manager.getFileStream(_storeUrl2));
-      expect(callCount, 1);
-    });
-
-    test('reject() removes disk file — no orphaned image file on disk',
-        () async {
-      final mockClient = http_testing.MockClient((request) async {
-        return http.Response.bytes(_pngBytes, 200);
-      });
-
-      final interceptor = _RejectingStoreInterceptor();
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheDirectoryProvider: () async => testTempDir,
-        cacheInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
-
-      await firstFileInfo(manager.getFileStream(_storeUrl3));
-
-      // Derive the expected file path using the same formula as DefaultCacheManager.
-      final keyHash = _storeUrl3.hashCode.toUnsigned(32).toRadixString(16);
-      final expectedFile = io.File(
-        '${testTempDir.path}/cached_network_image_ce/$keyHash.png',
-      );
-      expect(await expectedFile.exists(), isFalse,
-          reason: 'onStore reject() must delete the written file');
-    });
-  });
-
-  group('onHit reject + onMiss resolve interaction', () {
-    test(
-        'onHit reject() triggers onMiss chain — miss interceptor wins over re-download',
-        () async {
-      var callCount = 0;
-      final mockClient = http_testing.MockClient((request) async {
-        callCount++;
-        return http.Response.bytes(_pngBytes, 200);
-      });
-
-      // Populate cache for _hitRejectMissUrl.
-      final setupManager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheDirectoryProvider: () async => testTempDir,
-      );
-      await firstFileInfo(setupManager.getFileStream(_hitRejectMissUrl));
-      await setupManager.dispose();
-      callCount = 0; // reset after initial download
-
-      // Create a synthetic file the miss interceptor will return.
-      final syntheticFilePath =
-          '${testTempDir.path}/synthetic_hit_reject_miss.png';
-      await io.File(syntheticFilePath).writeAsBytes(_pngBytes);
-      final syntheticFile = const LocalFileSystem().file(syntheticFilePath);
-      final syntheticValidTill = DateTime.now().add(const Duration(days: 7));
-      final syntheticFileInfo = FileInfo(
-        syntheticFile,
-        FileSource.Cache,
-        syntheticValidTill,
-        _hitRejectMissUrl,
-      );
-
-      var onHitWasCalled = false;
-      final rejectingHit = _TrackingRejectingHitInterceptor(
-        onCalled: () => onHitWasCalled = true,
-      );
-      final resolvingMiss = _ResolvingMissInterceptor(syntheticFileInfo);
-
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => mockClient,
-        cacheDirectoryProvider: () async => testTempDir,
-        cacheInterceptors: [rejectingHit, resolvingMiss],
-      );
-      addTearDown(manager.dispose);
-
-      final result =
-          await firstFileInfo(manager.getFileStream(_hitRejectMissUrl));
-
-      // onHit fired (proves the hit path was reached, not just a plain miss).
-      expect(onHitWasCalled, isTrue,
-          reason: 'onHit must have fired for a cached URL');
-      // Miss interceptor resolved → no HTTP call.
-      expect(callCount, equals(0),
-          reason: 'miss interceptor resolved, so no re-download expected');
-      // Got the synthetic FileInfo.
-      expect(result.file.path, equals(syntheticFile.path));
-    });
-  });
+  }
 }
 
 // ── Test interceptor implementations ────────────────────────────────────────

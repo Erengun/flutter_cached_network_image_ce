@@ -18,10 +18,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   /// Declares every parameter of the IO constructor so the analyzer, which
   /// resolves the conditional export to this stub, accepts them.
   ///
-  /// [cacheInterceptors] is IO only: the web [DefaultCacheManager] does not
-  /// declare it, so code passing it does not compile for web. The web class
-  /// accepts [cacheDirectoryProvider] and [metadataDirectoryProvider] but
-  /// ignores them.
+  /// The web class accepts [cacheDirectoryProvider] and
+  /// [metadataDirectoryProvider] but ignores them.
   DefaultCacheManager({
     this.stalePeriod = const Duration(days: 7),
     this.maxNrOfCacheObjects = 200,

@@ -343,8 +343,8 @@ which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 ### Cache Interceptors
 
 Intercept cache hit, miss, and store events to control how entries are read from and written to
-the cache index. Only available on native IO targets (Android, iOS, macOS, Linux, Windows); not
-available on web.
+the cache index. On web, cache and HTTP interceptors run only with
+`ImageRenderMethodForWeb.HttpGet`; `HtmlImage` lets the browser load the image.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';

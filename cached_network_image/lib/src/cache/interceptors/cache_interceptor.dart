@@ -30,9 +30,8 @@ class CacheMissData {
 
 /// Data passed to [CacheInterceptor.onStore].
 ///
-/// Note: [file] is a `dart:io` [File]. This class is only available on
-/// native IO platforms (Android, iOS, macOS, Linux, Windows). It is not
-/// available on web.
+/// [file] holds the downloaded bytes. On web it is an in-memory file, since
+/// there is no file system.
 class CacheStoreData {
   const CacheStoreData({
     required this.url,
@@ -102,8 +101,9 @@ class CacheStoreHandler {
 
 /// Abstract interceptor for cache lookup and storage events.
 ///
-/// This interceptor is specific to the IO [DefaultCacheManager] and is
-/// not available on web targets.
+/// Runs on every platform. On web it only runs with
+/// `ImageRenderMethodForWeb.HttpGet`, since `HtmlImage` lets the browser load
+/// the image and bypasses the cache manager.
 ///
 /// Override any hook you need; all default to passing through unchanged.
 ///

@@ -135,12 +135,14 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
     final previousCodec = _codec;
     _codec = codec;
     _framesEmitted = 0;
-    if (!animate) {
+    if (!animate || codec.frameCount == 1) {
       // A paused image has no cycle to keep in step with, so the incoming
       // codec's first frame is a first frame again. Leaving the outgoing
       // codec's timing in place would hold the replacement back for up to a
       // frame duration and arm a timer that nothing in the paused lifecycle
-      // ever clears, stranding every codec that follows.
+      // ever clears, stranding every codec that follows. A single-frame codec
+      // has no cycle either, and its retained frame is replayed through
+      // `_handleAppFrame`, which would otherwise wait out the old timing.
       _frameDuration = null;
       _shownTimestamp = null;
     }
@@ -323,9 +325,11 @@ class MultiImageStreamCompleter extends ImageStreamCompleter {
       }
       if (frame == null) {
         // The decode failed and was already reported. Nothing further is
-        // scheduled, so a timer left set here would hold back replacements.
+        // scheduled, so a timer left set here would hold back replacements,
+        // and no cycle end will switch to a codec already buffered.
         _timer?.cancel();
         _timer = null;
+        if (_nextImageCodec != null) _switchToNewCodec();
         return;
       }
       final duration = _clampedDuration(frame);

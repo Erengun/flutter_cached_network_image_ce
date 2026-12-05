@@ -595,6 +595,99 @@ void main() {
     handle.dispose();
   });
 
+  testWidgets('A buffered codec is shown after an animated frame fails',
+      (WidgetTester tester) async {
+    const frameDuration = Duration(milliseconds: 200);
+    final codecStream = StreamController<Codec>();
+    final gifCodec = MockCodec()
+      ..frameCount = 3
+      ..repetitionCount = -1;
+    final refreshedCodec = MockCodec()..frameCount = 1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    final streamListener = ImageStreamListener((ImageInfo _, bool __) {});
+    final handle = imageStream.keepAlive();
+    imageStream.addListener(streamListener);
+
+    codecStream.add(gifCodec);
+    await tester.idle();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image20x10));
+    await tester.idle();
+    await tester.pump();
+    gifCodec.completeNextFrame(FakeFrameInfo(frameDuration, image200x100));
+    await tester.idle();
+    // The second frame waits on a timer, so the refresh is buffered.
+    await tester.pump(const Duration(milliseconds: 50));
+    codecStream.add(refreshedCodec);
+    await tester.idle();
+    expect(refreshedCodec.numFramesAsked, 0);
+    await tester.pump(frameDuration);
+    expect(gifCodec.numFramesAsked, 3);
+
+    // The third frame fails mid-cycle, so no cycle end will switch codecs.
+    gifCodec.failNextFrame('frame completion error');
+    await tester.idle();
+    expect(tester.takeException(), 'frame completion error');
+    expect(refreshedCodec.numFramesAsked, 1);
+
+    imageStream.removeListener(streamListener);
+    handle.dispose();
+  });
+
+  testWidgets('A retained single frame ignores the previous codec timing',
+      (WidgetTester tester) async {
+    final codecStream = StreamController<Codec>();
+    final gifCodec = MockCodec()
+      ..frameCount = 2
+      ..repetitionCount = -1;
+    final staticCodec = MockCodec()..frameCount = 1;
+    final ImageStreamCompleter imageStream = MultiImageStreamCompleter(
+      codec: codecStream.stream,
+      scale: 1.0,
+    );
+
+    final emittedImages = <ImageInfo>[];
+    final streamListener = ImageStreamListener(
+      (ImageInfo image, bool synchronousCall) => emittedImages.add(image),
+    );
+    final handle = imageStream.keepAlive();
+    imageStream.addListener(streamListener);
+
+    // The GIF shows a frame that lasts three seconds.
+    codecStream.add(gifCodec);
+    await tester.idle();
+    gifCodec.completeNextFrame(
+      FakeFrameInfo(const Duration(seconds: 3), image20x10),
+    );
+    await tester.idle();
+    await tester.pump();
+    expect(emittedImages, hasLength(1));
+
+    // A static refresh replaces it, and its frame is retained because the
+    // listener leaves while it decodes.
+    codecStream.add(staticCodec);
+    await tester.idle();
+    imageStream.removeListener(streamListener);
+    final staticFrame =
+        FakeFrameInfo(const Duration(milliseconds: 200), image50x50);
+    staticCodec.completeNextFrame(staticFrame);
+    await tester.idle();
+
+    // The returning listener first gets the current image back, then the
+    // retained frame on the next app frame, not after the GIF's three seconds.
+    imageStream.addListener(streamListener);
+    await tester.idle();
+    await tester.pump();
+    expect(emittedImages, hasLength(3));
+    expect(emittedImages.last.image.isCloneOf(staticFrame.image), true);
+
+    imageStream.removeListener(streamListener);
+    handle.dispose();
+  });
+
   testWidgets('A new codec is shown after a finite animation ends',
       (WidgetTester tester) async {
     const frameDuration = Duration(milliseconds: 200);

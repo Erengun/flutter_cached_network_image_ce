@@ -15,13 +15,19 @@ export 'cache_entry_metadata.dart';
 /// This is used as the fallback in the conditional import and should
 /// never actually be instantiated at runtime.
 class DefaultCacheManager extends CacheManager with ImageCacheManager {
+  /// Mirrors the IO and web constructors so the analyzer, which resolves the
+  /// conditional export to this stub, accepts every parameter.
+  ///
+  /// IO only: [cacheDirectoryProvider], [metadataDirectoryProvider],
+  /// [httpInterceptors] and [cacheInterceptors]. The web [DefaultCacheManager]
+  /// does not declare them, so code passing them does not compile for web.
   DefaultCacheManager({
-    Duration stalePeriod = const Duration(days: 7),
-    int maxNrOfCacheObjects = 200,
+    this.stalePeriod = const Duration(days: 7),
+    this.maxNrOfCacheObjects = 200,
     this.maxIdleDuration,
     this.maxCacheSizeInBytes,
     this.cleanupOnInitialize = true,
-    ConnectionParameters? connectionParameters,
+    this.connectionParameters,
     http.Client Function()? httpClientFactory,
     CacheDirectoryProvider? cacheDirectoryProvider,
     CacheDirectoryProvider? metadataDirectoryProvider,
@@ -33,6 +39,15 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       'DefaultCacheManager is not supported on this platform.',
     );
   }
+
+  /// Duration before cached files are considered stale.
+  final Duration stalePeriod;
+
+  /// Maximum number of objects in the cache before cleanup.
+  final int maxNrOfCacheObjects;
+
+  /// Optional connection parameters for HTTP timeouts.
+  final ConnectionParameters? connectionParameters;
 
   /// Maximum time an entry may remain unaccessed before cleanup removes it.
   final Duration? maxIdleDuration;

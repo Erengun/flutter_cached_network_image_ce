@@ -1,6 +1,6 @@
 ## Unreleased
 
-* **Fix:** `flutter analyze` rejected `httpClientFactory`, `cacheDirectoryProvider`, `metadataDirectoryProvider`, `httpInterceptors` and `cacheInterceptors` on `DefaultCacheManager`, and reported `CacheDirectoryProvider` as undefined, when imported through `package:cached_network_image_ce/cached_network_image.dart`. The analyzer reads the stub `DefaultCacheManager`, which lacked these parameters. The stub now declares them and exports `CacheDirectoryProvider`. A test keeps the stub's constructor in step with the IO one (issue #94).
+* **Fix:** `flutter analyze` rejected `httpClientFactory`, `cacheDirectoryProvider`, `metadataDirectoryProvider`, `httpInterceptors` and `cacheInterceptors` on `DefaultCacheManager`, and reported `CacheDirectoryProvider` as undefined, when imported through `package:cached_network_image_ce/cached_network_image.dart`. The analyzer reads the stub `DefaultCacheManager`, which lacked these parameters. The stub now declares them, exports `CacheDirectoryProvider`, and exposes the `stalePeriod`, `maxNrOfCacheObjects` and `connectionParameters` fields. `cacheDirectoryProvider`, `metadataDirectoryProvider`, `httpInterceptors` and `cacheInterceptors` are IO only; the web `DefaultCacheManager` does not accept them. A test keeps the stub's constructor in step with the IO one (issue #94).
 
 ## [4.14.0] - 2026-12-05
 

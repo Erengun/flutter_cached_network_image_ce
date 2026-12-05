@@ -7,16 +7,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
 /// Named parameters of the `DefaultCacheManager({...})` constructor in
-/// [source].
+/// [source], one per line as `dart format` writes them.
 Set<String> _constructorParams(String source) {
-  final start = source.indexOf('  DefaultCacheManager({');
-  final end = source.indexOf('})', start);
-  return source
-      .substring(start + '  DefaultCacheManager({'.length, end)
-      .split(',')
-      .map((param) => param.split('=').first.trim())
-      .where((param) => param.isNotEmpty)
-      .map((param) => param.split(RegExp(r'[\s.]')).last)
+  final lines = source.split('\n');
+  final start = lines.indexOf('  DefaultCacheManager({');
+  expect(start, isNonNegative, reason: 'constructor header not found');
+  final end = lines.indexWhere((line) => line.startsWith('  })'), start);
+  expect(end, greaterThan(start), reason: 'constructor end not found');
+  return lines
+      .sublist(start + 1, end)
+      .map((line) => line.split('=').first.trim())
+      .where((param) => param.isNotEmpty && !param.startsWith('//'))
+      .map((param) => param.replaceAll(',', '').split(RegExp(r'[\s.]')).last)
       .toSet();
 }
 
@@ -49,6 +51,16 @@ void main() {
       ),
       throwsUnsupportedError,
     );
+  });
+
+  test('stub exposes the public IO configuration fields', () {
+    List<Object?> fields(stub.DefaultCacheManager manager) => [
+          manager.stalePeriod,
+          manager.maxNrOfCacheObjects,
+          manager.connectionParameters,
+        ];
+
+    expect(fields, isA<Function>());
   });
 }
 

@@ -374,7 +374,12 @@ final manager = DefaultCacheManager(
 
 When `onStore` rejects, the downloaded file is copied to a system-temp location, the
 cache-directory copy is deleted (no orphan), and the temp copy is yielded to the caller for
-this request only.
+this request only. With `maxWidth` or `maxHeight`, a rejected download is delivered at its
+original size and is not cached under the resized key either.
+
+`getImageFile` with `maxWidth` or `maxHeight` keeps the image under a separate resized key; a
+cache hit on that key does not run `onHit`. `CacheStoreData.file` is for inspection: on web it
+is an in-memory file and changes to it are not stored.
 
 ### Pre-caching Images
 

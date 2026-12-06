@@ -8,16 +8,30 @@ import 'package:http/http.dart' as http;
 final class TrackedResponseBody {
   TrackedResponseBody(http.StreamedResponse original)
       : _source = original.stream {
-    response = http.StreamedResponse(
-      _ListenTrackingStream(this),
-      original.statusCode,
-      contentLength: original.contentLength,
-      request: original.request,
-      headers: original.headers,
-      isRedirect: original.isRedirect,
-      persistentConnection: original.persistentConnection,
-      reasonPhrase: original.reasonPhrase,
-    );
+    final body = _ListenTrackingStream(this);
+    // Keeps the final URL after redirects, which the http clients report.
+    response = original is http.BaseResponseWithUrl
+        ? _StreamedResponseWithUrl(
+            body,
+            original.statusCode,
+            url: (original as http.BaseResponseWithUrl).url,
+            contentLength: original.contentLength,
+            request: original.request,
+            headers: original.headers,
+            isRedirect: original.isRedirect,
+            persistentConnection: original.persistentConnection,
+            reasonPhrase: original.reasonPhrase,
+          )
+        : http.StreamedResponse(
+            body,
+            original.statusCode,
+            contentLength: original.contentLength,
+            request: original.request,
+            headers: original.headers,
+            isRedirect: original.isRedirect,
+            persistentConnection: original.persistentConnection,
+            reasonPhrase: original.reasonPhrase,
+          );
   }
 
   final Stream<List<int>> _source;
@@ -32,6 +46,25 @@ final class TrackedResponseBody {
     _read = true;
     await cancelResponseBody(_source);
   }
+}
+
+/// A [http.StreamedResponse] that keeps the final URL after redirects.
+final class _StreamedResponseWithUrl extends http.StreamedResponse
+    implements http.BaseResponseWithUrl {
+  _StreamedResponseWithUrl(
+    super.stream,
+    super.statusCode, {
+    required this.url,
+    super.contentLength,
+    super.request,
+    super.headers,
+    super.isRedirect,
+    super.persistentConnection,
+    super.reasonPhrase,
+  });
+
+  @override
+  final Uri url;
 }
 
 final class _ListenTrackingStream extends Stream<List<int>> {

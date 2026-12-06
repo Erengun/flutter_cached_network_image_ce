@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 
+import '../image_data.dart';
 import '../support/web_cache_manager.dart';
 
 // Minimal PNG bytes (1x1 transparent pixel)
@@ -248,6 +249,25 @@ void main() {
           expect(result.validTill, syntheticValidTill);
           expect(result.originalUrl, _missUrl1);
         });
+
+        test('a throwing onMiss fails the stream instead of hanging it',
+            () async {
+          final manager = createManager(
+            httpClientFactory: () => http_testing.MockClient(
+              (_) async => http.Response.bytes(_pngBytes, 200),
+            ),
+            cacheInterceptors: [_ThrowingMissInterceptor()],
+          );
+          addTearDown(manager.dispose);
+
+          await expectLater(
+            manager
+                .getFileStream('https://example.com/cache_miss_throws.png')
+                .toList()
+                .timeout(const Duration(seconds: 5)),
+            throwsA(isA<StateError>()),
+          );
+        });
       });
 
       group('onStore interceptor', () {
@@ -297,6 +317,26 @@ void main() {
           // Second fetch hits the cache — no additional HTTP call.
           await firstFileInfo(manager.getFileStream(_storeUrl2));
           expect(callCount, 1);
+        });
+
+        test('reject() also keeps a resized image out of the cache', () async {
+          var callCount = 0;
+          final mockClient = http_testing.MockClient((request) async {
+            callCount++;
+            return http.Response.bytes(kStaticWebpImage, 200);
+          });
+
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            cacheInterceptors: [_RejectingStoreInterceptor()],
+          );
+          addTearDown(manager.dispose);
+
+          const url = 'https://example.com/cache_store_resized.webp';
+          await firstFileInfo(manager.getImageFile(url, maxWidth: 4));
+          await firstFileInfo(manager.getImageFile(url, maxWidth: 4));
+
+          expect(callCount, 2);
         });
 
         test('reject() removes disk file — no orphaned image file on disk',
@@ -417,6 +457,13 @@ class _ResolvingMissInterceptor extends CacheInterceptor {
   @override
   void onMiss(CacheMissData data, CacheMissHandler handler) {
     handler.resolve(synthetic);
+  }
+}
+
+class _ThrowingMissInterceptor extends CacheInterceptor {
+  @override
+  void onMiss(CacheMissData data, CacheMissHandler handler) {
+    throw StateError('onMiss failed');
   }
 }
 

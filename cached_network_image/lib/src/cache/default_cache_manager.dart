@@ -405,10 +405,17 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     if (cachedFile == null || cachedFile.validTill.isBefore(clock.now())) {
       if (cachedFile == null) {
         // Run onMiss chain — interceptor may provide a synthetic response
-        final syntheticFile = await runOnMissChain(
-          _cacheInterceptors,
-          CacheMissData(key: key, url: url),
-        );
+        final FileInfo? syntheticFile;
+        try {
+          syntheticFile = await runOnMissChain(
+            _cacheInterceptors,
+            CacheMissData(key: key, url: url),
+          );
+        } on Object catch (e, stackTrace) {
+          if (controller.hasListener) controller.addError(e, stackTrace);
+          await controller.close();
+          return;
+        }
         if (syntheticFile != null) {
           controller.add(syntheticFile);
           await controller.close();
@@ -535,7 +542,14 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         );
         switch (errorOutcome) {
           case HttpErrorResolved(:final response):
-            yield* _processResponse(url, key, withProgress, response);
+            await for (final event
+                in _processResponse(url, key, withProgress, response)) {
+              if (event is DownloadProgress) {
+                if (event.downloaded <= reportedBytes) continue;
+                reportedBytes = event.downloaded;
+              }
+              yield event;
+            }
             return;
           case HttpErrorRetry(
               request: final retried,
@@ -674,6 +688,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     );
     final releaseFinalPath = await _cleanup.beginPathUse(relativePath);
     late final String deliveryPath;
+    late final bool stored;
     late final DateTime validTill;
     var movedToFinalPath = false;
     try {
@@ -735,7 +750,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         length: receivedBytes,
         touchedAt: clock.now(),
       );
-      final storeOutcome = await runOnStoreChain(
+      stored = await runOnStoreChain(
         _cacheInterceptors,
         CacheStoreData(
           url: url,
@@ -744,7 +759,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           file: io.File(filePath),
         ),
       );
-      if (storeOutcome) {
+      if (stored) {
         await _storeMetadata(sanitizedKey, metadata);
         deliveryPath = filePath;
       } else {
@@ -771,7 +786,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     }
 
     final localFile = const LocalFileSystem().file(deliveryPath);
-    yield FileInfo(localFile, FileSource.Online, validTill, url);
+    final fileInfo = FileInfo(localFile, FileSource.Online, validTill, url);
+    yield stored ? fileInfo : markStoreRejected(fileInfo);
   }
 
   @override
@@ -1483,11 +1499,12 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     int disposeCount,
   ) async* {
     if (maxHeight == null && maxWidth == null) {
-      yield* getFileStream(
+      yield* _getFileStream(
         url,
-        key: key,
-        headers: headers,
-        withProgress: withProgress,
+        key ?? url,
+        headers,
+        withProgress,
+        disposeCount: disposeCount,
       );
       return;
     }
@@ -1563,7 +1580,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       if (response is DownloadProgress) {
         yield response;
       }
-      if (response is FileInfo) {
+      if (response is FileInfo && isStoreRejected(response)) {
+        yield response;
+      } else if (response is FileInfo) {
         yield await _resizeImageFile(
           response,
           resizedKey,

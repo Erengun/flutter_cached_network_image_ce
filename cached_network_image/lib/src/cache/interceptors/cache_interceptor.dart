@@ -30,8 +30,9 @@ class CacheMissData {
 
 /// Data passed to [CacheInterceptor.onStore].
 ///
-/// [file] holds the downloaded bytes. On web it is an in-memory file, since
-/// there is no file system.
+/// [file] holds the downloaded bytes, for inspection only. On web it is an
+/// in-memory file, since there is no file system, and changes to it are not
+/// stored.
 class CacheStoreData {
   const CacheStoreData({
     required this.url,
@@ -106,6 +107,9 @@ class CacheStoreHandler {
 /// the image and bypasses the cache manager.
 ///
 /// Override any hook you need; all default to passing through unchanged.
+///
+/// `getImageFile` with `maxWidth` or `maxHeight` keeps the image under a
+/// separate resized key. A cache hit on that key does not run [onHit].
 ///
 /// Each hook MUST call exactly one of [handler.next], [handler.resolve], or
 /// [handler.reject]. Failing to call any method will permanently stall the

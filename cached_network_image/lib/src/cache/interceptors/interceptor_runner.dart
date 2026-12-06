@@ -237,6 +237,19 @@ Future<FileInfo?> runOnMissChain(
   return completer.future;
 }
 
+/// Marks downloads an onStore interceptor kept out of the cache, so the
+/// resize path does not store them under a resized key either.
+final Expando<bool> _rejectedStores = Expando('rejected store');
+
+/// Delivers [fileInfo] as a download that onStore kept out of the cache.
+FileInfo markStoreRejected(FileInfo fileInfo) {
+  _rejectedStores[fileInfo] = true;
+  return fileInfo;
+}
+
+/// Whether [fileInfo] is a download that onStore kept out of the cache.
+bool isStoreRejected(FileInfo fileInfo) => _rejectedStores[fileInfo] ?? false;
+
 Future<bool> runOnStoreChain(
   List<CacheInterceptor> interceptors,
   CacheStoreData initial,

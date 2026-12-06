@@ -269,6 +269,30 @@ void main() {
           expect(await info.file.readAsBytes(), _pngBytes);
         });
 
+        test('onResponse sees the final url after redirects', () async {
+          final finalUrl = Uri.parse('https://cdn.example.com/final.png');
+          final mockClient = _FixedResponseClient(
+            () => _StreamedResponseWithUrl(
+              Stream.value(_pngBytes),
+              200,
+              url: finalUrl,
+            ),
+          );
+          final seen = <Uri?>[];
+
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            httpInterceptors: [_UrlRecordingInterceptor(seen)],
+          );
+          addTearDown(manager.dispose);
+
+          await firstFileInfo(
+            manager.getFileStream('https://example.com/redirected.png'),
+          );
+
+          expect(seen, [finalUrl]);
+        });
+
         test('next() passes through — original response is used', () async {
           final mockClient = http_testing.MockClient((request) async {
             return http.Response.bytes(_pngBytes, 200);
@@ -523,6 +547,37 @@ void main() {
           expect(events.last, isA<FileInfo>());
         });
 
+        test('progress does not go backwards when onError resolves', () async {
+          final mockClient = http_testing.MockClient.streaming((_, __) async {
+            final body = StreamController<List<int>>();
+            body
+              ..add(_pngBytes.sublist(0, 8))
+              ..addError(http.ClientException('connection closed'))
+              ..close();
+            return http.StreamedResponse(body.stream, 200);
+          });
+
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            httpInterceptors: [_ChunkedErrorResolvingInterceptor()],
+          );
+          addTearDown(manager.dispose);
+
+          final events = await manager
+              .getFileStream(
+                'https://example.com/resolve-progress.png',
+                withProgress: true,
+              )
+              .toList();
+          final downloaded = [
+            for (final event in events)
+              if (event is DownloadProgress) event.downloaded,
+          ];
+
+          expect(downloaded, [8, _pngBytes.length]);
+          expect(events.last, isA<FileInfo>());
+        });
+
         test('retry() settles when the response arrives, before the body ends',
             () async {
           final body = StreamController<List<int>>();
@@ -676,6 +731,29 @@ void main() {
 
           await expectLater(events, throwsA(isA<http.ClientException>()));
           await disposing;
+          expect(sends, 1);
+        });
+
+        test(
+            'does not resend when dispose came before an image stream is heard',
+            () async {
+          var sends = 0;
+          final mockClient = http_testing.MockClient((_) async {
+            sends++;
+            throw http.ClientException('offline');
+          });
+
+          final manager = createManager(
+            httpClientFactory: () => mockClient,
+            httpInterceptors: [_RetryingErrorInterceptor(maxRetries: 1)],
+          );
+
+          final stream = manager
+              .getImageFile('https://example.com/retry-dispose-unsized.png');
+          await manager.dispose();
+
+          await expectLater(
+              stream.toList(), throwsA(isA<http.ClientException>()));
           expect(sends, 1);
         });
 
@@ -963,6 +1041,27 @@ class _ErrorResolvingInterceptor extends HttpInterceptor {
   }
 }
 
+/// Resolves errors with [_pngBytes] sent in small chunks, so its progress
+/// starts below what a failed attempt already reported.
+class _ChunkedErrorResolvingInterceptor extends HttpInterceptor {
+  @override
+  void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
+    handler.resolve(
+      HttpResponseData(
+        response: http.StreamedResponse(
+          Stream.fromIterable([
+            _pngBytes.sublist(0, 4),
+            _pngBytes.sublist(4, 8),
+            _pngBytes.sublist(8),
+          ]),
+          200,
+        ),
+        originalUrl: 'https://example.com/resolve-progress.png',
+      ),
+    );
+  }
+}
+
 class _PassthroughErrorInterceptor extends HttpInterceptor {
   @override
   void onError(Object error, StackTrace stackTrace, HttpErrorHandler handler) {
@@ -1037,6 +1136,42 @@ class _RetryAwaitingInterceptor extends HttpInterceptor {
       return;
     }
     _retry = handler.retry();
+  }
+}
+
+/// A response that reports [url] as its final url, as http clients do.
+final class _StreamedResponseWithUrl extends http.StreamedResponse
+    implements http.BaseResponseWithUrl {
+  _StreamedResponseWithUrl(super.stream, super.statusCode, {required this.url});
+
+  @override
+  final Uri url;
+}
+
+/// Returns [respond]'s response as is; MockClient would rebuild it.
+class _FixedResponseClient extends http.BaseClient {
+  _FixedResponseClient(this.respond);
+
+  final http.StreamedResponse Function() respond;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async =>
+      respond();
+}
+
+/// Records the final url of each response it sees.
+class _UrlRecordingInterceptor extends HttpInterceptor {
+  _UrlRecordingInterceptor(this.seen);
+
+  final List<Uri?> seen;
+
+  @override
+  void onResponse(HttpResponseData response, HttpResponseHandler handler) {
+    final res = response.response;
+    seen.add(res is http.BaseResponseWithUrl
+        ? (res as http.BaseResponseWithUrl).url
+        : null);
+    handler.next(response);
   }
 }
 

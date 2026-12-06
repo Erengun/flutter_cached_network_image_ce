@@ -324,10 +324,17 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     if (cachedFile == null || cachedFile.validTill.isBefore(clock.now())) {
       if (cachedFile == null) {
         // Run onMiss chain — interceptor may provide a synthetic response
-        final syntheticFile = await runOnMissChain(
-          _cacheInterceptors,
-          CacheMissData(key: key, url: url),
-        );
+        final FileInfo? syntheticFile;
+        try {
+          syntheticFile = await runOnMissChain(
+            _cacheInterceptors,
+            CacheMissData(key: key, url: url),
+          );
+        } on Object catch (e, stackTrace) {
+          if (controller.hasListener) controller.addError(e, stackTrace);
+          await controller.close();
+          return;
+        }
         if (syntheticFile != null) {
           controller.add(syntheticFile);
           await controller.close();
@@ -454,7 +461,14 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         );
         switch (errorOutcome) {
           case HttpErrorResolved(:final response):
-            yield* _processResponse(url, key, withProgress, response);
+            await for (final event
+                in _processResponse(url, key, withProgress, response)) {
+              if (event is DownloadProgress) {
+                if (event.downloaded <= reportedBytes) continue;
+                reportedBytes = event.downloaded;
+              }
+              yield event;
+            }
             return;
           case HttpErrorRetry(
               request: final retried,
@@ -544,7 +558,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
             url: url, key: key, metadata: metadata, file: downloaded),
       );
       if (!store) {
-        yield FileInfo(downloaded, FileSource.Online, validTill, url);
+        yield markStoreRejected(
+          FileInfo(downloaded, FileSource.Online, validTill, url),
+        );
         return;
       }
     }
@@ -1110,11 +1126,12 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     // On web, we don't support disk-based image resizing.
     // Just forward to getFileStream.
     if (maxHeight == null && maxWidth == null) {
-      yield* getFileStream(
+      yield* _getFileStream(
         url,
-        key: key,
-        headers: headers,
-        withProgress: withProgress,
+        key ?? url,
+        headers,
+        withProgress,
+        disposeCount: disposeCount,
       );
       return;
     }
@@ -1184,7 +1201,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
       if (response is DownloadProgress) {
         yield response;
       }
-      if (response is FileInfo) {
+      if (response is FileInfo && isStoreRejected(response)) {
+        yield response;
+      } else if (response is FileInfo) {
         // Store the original bytes under the resized key.
         final bytes = await response.file.readAsBytes();
         final file = await putFile(

@@ -115,11 +115,12 @@ class HttpErrorHandler {
   ///
   /// The onRequest interceptors do not run again. The response goes through
   /// the onResponse interceptors, and a new failure comes back to onError
-  /// with [retryCount] one higher. Progress events restart from zero.
+  /// with [retryCount] one higher. Progress events never go back: the retry
+  /// reports progress once it passes what earlier attempts reported.
   ///
-  /// The returned future completes when the retried attempt settles: once
-  /// its response passes the onResponse interceptors, or before its error
-  /// reaches onError.
+  /// The returned future completes when the retried attempt settles: when
+  /// its response arrives, before the onResponse interceptors run, or before
+  /// its error reaches onError.
   ///
   /// The request is not sent if the download's listener has canceled or the
   /// cache manager was disposed since the download started; the original

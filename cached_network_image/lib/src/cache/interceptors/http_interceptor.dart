@@ -54,10 +54,9 @@ class HttpRequestHandler {
 /// all remaining interceptors and return this response immediately, or
 /// [reject] to convert the response into an error.
 ///
-/// A replacement response must not derive its body from the original
-/// response's stream. Once the chain returns a different response instance,
-/// the original body is canceled to release its connection, and reading a
-/// stream derived from it throws a [StateError].
+/// A replacement response may forward or transform the original body; it
+/// stays readable. If nothing reads the original body, it is canceled to
+/// release its connection once the download finishes or fails.
 ///
 /// `.create()` is for internal use by the package only.
 class HttpResponseHandler {
@@ -115,11 +114,12 @@ class HttpErrorHandler {
   ///
   /// The onRequest interceptors do not run again. The response goes through
   /// the onResponse interceptors, and a new failure comes back to onError
-  /// with [retryCount] one higher. Progress events restart from zero.
+  /// with [retryCount] one higher. Progress events never go back: the retry
+  /// reports progress once it passes what earlier attempts reported.
   ///
-  /// The returned future completes when the retried attempt settles: once
-  /// its response passes the onResponse interceptors, or before its error
-  /// reaches onError.
+  /// The returned future completes when the retried attempt settles: when
+  /// its response arrives, before the onResponse interceptors run, or before
+  /// its error reaches onError.
   ///
   /// The request is not sent if the download's listener has canceled or the
   /// cache manager was disposed since the download started; the original

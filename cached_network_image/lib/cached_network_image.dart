@@ -20,8 +20,7 @@ export 'package:cached_network_image_platform_interface_ce/cached_network_image_
 
 export 'src/cache/cleanup_strategy.dart';
 export 'src/cache/default_cache_manager_factory.dart';
-export 'src/cache/interceptors/cache_interceptor.dart'
-    if (dart.library.js_interop) 'src/cache/interceptors/cache_interceptor_stub.dart';
+export 'src/cache/interceptors/cache_interceptor.dart';
 export 'src/cache/interceptors/http_interceptor.dart';
 export 'src/cache/interceptors/retry_interceptor.dart';
 export 'src/cached_image_widget.dart';

@@ -276,8 +276,8 @@ browser and are not counted.
 
 Intercept and modify HTTP requests, responses, and errors before they reach the cache layer.
 Useful for adding auth headers, logging, retrying, or short-circuiting with a synthetic response.
-Only available on native IO targets (Android, iOS, macOS, Linux, Windows); the web
-`DefaultCacheManager` has no `httpInterceptors` parameter.
+Available on every platform. On web they run only with `ImageRenderMethodForWeb.HttpGet`;
+`HtmlImage` lets the browser load the image and bypasses the cache manager.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';
@@ -343,8 +343,8 @@ which errors are retried. Put `RetryInterceptor` last in `httpInterceptors`.
 ### Cache Interceptors
 
 Intercept cache hit, miss, and store events to control how entries are read from and written to
-the cache index. Only available on native IO targets (Android, iOS, macOS, Linux, Windows); not
-available on web.
+the cache index. On web, cache and HTTP interceptors run only with
+`ImageRenderMethodForWeb.HttpGet`; `HtmlImage` lets the browser load the image.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';
@@ -374,7 +374,12 @@ final manager = DefaultCacheManager(
 
 When `onStore` rejects, the downloaded file is copied to a system-temp location, the
 cache-directory copy is deleted (no orphan), and the temp copy is yielded to the caller for
-this request only.
+this request only. With `maxWidth` or `maxHeight`, a rejected download is delivered at its
+original size and is not cached under the resized key either.
+
+`getImageFile` with `maxWidth` or `maxHeight` keeps the image under a separate resized key; a
+cache hit on that key does not run `onHit`. `CacheStoreData.file` is for inspection: on web it
+is an in-memory file and changes to it are not stored.
 
 ### Pre-caching Images
 

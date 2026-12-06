@@ -276,8 +276,8 @@ browser and are not counted.
 
 Intercept and modify HTTP requests, responses, and errors before they reach the cache layer.
 Useful for adding auth headers, logging, retrying, or short-circuiting with a synthetic response.
-Only available on native IO targets (Android, iOS, macOS, Linux, Windows); the web
-`DefaultCacheManager` has no `httpInterceptors` parameter.
+Available on every platform. On web they run only with `ImageRenderMethodForWeb.HttpGet`;
+`HtmlImage` lets the browser load the image and bypasses the cache manager.
 
 ```dart
 import 'package:cached_network_image_ce/cached_network_image.dart';

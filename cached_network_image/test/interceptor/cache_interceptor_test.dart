@@ -214,6 +214,29 @@ void main() {
         });
       });
 
+      group('onHit failures', () {
+        test('a throwing onHit on a fresh entry fails the stream', () async {
+          final manager = createManager(
+            httpClientFactory: () => http_testing.MockClient(
+              (_) async => http.Response.bytes(_pngBytes, 200),
+            ),
+            cacheInterceptors: [_ThrowingHitInterceptor()],
+          );
+          addTearDown(manager.dispose);
+
+          const url = 'https://example.com/cache_hit_throws.png';
+          await firstFileInfo(manager.getFileStream(url)); // miss: cached
+
+          await expectLater(
+            manager
+                .getFileStream(url)
+                .toList()
+                .timeout(const Duration(seconds: 5)),
+            throwsA(isA<StateError>()),
+          );
+        });
+      });
+
       group('onMiss interceptor', () {
         test('resolve() with synthetic FileInfo — no HTTP call made', () async {
           var callCount = 0;
@@ -457,6 +480,13 @@ class _ResolvingMissInterceptor extends CacheInterceptor {
   @override
   void onMiss(CacheMissData data, CacheMissHandler handler) {
     handler.resolve(synthetic);
+  }
+}
+
+class _ThrowingHitInterceptor extends CacheInterceptor {
+  @override
+  void onHit(CacheHitData data, CacheHitHandler handler) {
+    throw StateError('onHit failed');
   }
 }
 

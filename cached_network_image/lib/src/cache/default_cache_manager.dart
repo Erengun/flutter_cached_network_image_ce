@@ -379,27 +379,34 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     FileInfo? cachedFile;
     try {
       cachedFile = await getFileFromCache(key);
-      if (cachedFile != null) {
-        final isExpired = cachedFile.validTill.isBefore(clock.now());
-        final hitOutcome = await runOnHitChain(
-          _cacheInterceptors,
-          CacheHitData(fileInfo: cachedFile, key: key, isExpired: isExpired),
-        );
-        if (hitOutcome is CacheHitReturn) {
-          cachedFile = hitOutcome.fileInfo;
-          controller.add(cachedFile);
-          withProgress = false;
-        } else {
-          // CacheHitRejected — treat as a miss, force re-download.
-          // withProgress stays as-is so progress events fire during re-download.
-          cachedFile = null;
-        }
-      }
     } on Object catch (e) {
       cacheLogger.log(
         'CacheManager: Failed to load cached file for $url with error:\n$e',
         CacheManagerLogLevel.debug,
       );
+    }
+    if (cachedFile != null) {
+      final isExpired = cachedFile.validTill.isBefore(clock.now());
+      final CacheHitOutcome hitOutcome;
+      try {
+        hitOutcome = await runOnHitChain(
+          _cacheInterceptors,
+          CacheHitData(fileInfo: cachedFile, key: key, isExpired: isExpired),
+        );
+      } on Object catch (e, stackTrace) {
+        if (controller.hasListener) controller.addError(e, stackTrace);
+        await controller.close();
+        return;
+      }
+      if (hitOutcome is CacheHitReturn) {
+        cachedFile = hitOutcome.fileInfo;
+        controller.add(cachedFile);
+        withProgress = false;
+      } else {
+        // CacheHitRejected — treat as a miss, force re-download.
+        // withProgress stays as-is so progress events fire during re-download.
+        cachedFile = null;
+      }
     }
 
     if (cachedFile == null || cachedFile.validTill.isBefore(clock.now())) {
@@ -482,11 +489,19 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     // A retry reads the body from the start; progress must not go backwards.
     var reportedBytes = 0;
     Completer<void>? nextRetryDone;
+    // The error a pending retry replaces, thrown if the retry is refused.
+    (Object, StackTrace)? refusedError;
     // Each pass is one attempt; an onError retry() starts the next one.
     while (true) {
       // Completed when this attempt settles, if it is a retry.
       final retryDone = nextRetryDone;
       nextRetryDone = null;
+      if (retryDone != null && !retryAllowed()) {
+        // Canceled or disposed while the failed attempt was cleaned up.
+        retryDone.complete();
+        final (error, stackTrace) = refusedError!;
+        Error.throwWithStackTrace(error, stackTrace);
+      }
       SharedHttpClientResponse? clientResponse;
       TrackedResponseBody? body;
       try {
@@ -564,6 +579,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
             }
             request = retried;
             nextRetryDone = done;
+            refusedError = (error, stackTrace);
             retryCount++;
           case HttpErrorRethrow(:final error, :final stackTrace):
             Error.throwWithStackTrace(error, stackTrace);

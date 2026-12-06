@@ -54,10 +54,9 @@ class HttpRequestHandler {
 /// all remaining interceptors and return this response immediately, or
 /// [reject] to convert the response into an error.
 ///
-/// A replacement response must not derive its body from the original
-/// response's stream. Once the chain returns a different response instance,
-/// the original body is canceled to release its connection, and reading a
-/// stream derived from it throws a [StateError].
+/// A replacement response may forward or transform the original body; it
+/// stays readable. If nothing reads the original body, it is canceled to
+/// release its connection once the download finishes or fails.
 ///
 /// `.create()` is for internal use by the package only.
 class HttpResponseHandler {

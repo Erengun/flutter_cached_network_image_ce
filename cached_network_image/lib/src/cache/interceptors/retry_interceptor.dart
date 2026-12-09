@@ -26,6 +26,10 @@ import 'socket_error.dart' if (dart.library.io) 'socket_error_io.dart';
 ///
 /// Put it last in `httpInterceptors`, so other interceptors see each error
 /// before it is retried and a retried request keeps their changes.
+///
+/// Retries stop once the cache manager's stream is canceled or the manager is
+/// disposed. `CachedNetworkImage` does not cancel that stream when its widget
+/// goes away, so a download it started keeps retrying until [maxAttempts].
 final class RetryInterceptor extends HttpInterceptor {
   RetryInterceptor({
     this.maxAttempts = 3,
@@ -64,6 +68,12 @@ final class RetryInterceptor extends HttpInterceptor {
 
   /// Retries network errors, including socket and TLS errors, timeouts, and
   /// HTTP 408, 429 and 5xx.
+  ///
+  /// On web the browser reports a request it blocked, for example by CORS or
+  /// mixed content, as the same `http.ClientException` as a network error,
+  /// and hides the status of a cross-origin response without CORS headers.
+  /// Such requests are retried up to [maxAttempts] although they cannot
+  /// succeed. Pass a [retryIf] or set [resetAfter] to limit this.
   static bool defaultRetryIf(Object error) => switch (error) {
         http.ClientException() || TimeoutException() => true,
         HttpExceptionWithStatus(:final statusCode) =>

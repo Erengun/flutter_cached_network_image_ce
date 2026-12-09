@@ -1,8 +1,13 @@
 import 'package:cached_network_image_platform_interface_ce/cached_network_image_platform_interface_ce.dart';
 import 'package:file/file.dart';
+import 'package:http/http.dart' as http;
 
+import 'cache_directory_provider.dart';
 import 'cleanup_strategy.dart';
+import 'interceptors/cache_interceptor.dart';
+import 'interceptors/http_interceptor.dart';
 
+export 'cache_directory_provider.dart';
 export 'cache_entry_metadata.dart';
 
 /// Stub [DefaultCacheManager] for unsupported platforms.
@@ -10,19 +15,38 @@ export 'cache_entry_metadata.dart';
 /// This is used as the fallback in the conditional import and should
 /// never actually be instantiated at runtime.
 class DefaultCacheManager extends CacheManager with ImageCacheManager {
+  /// Declares every parameter of the IO constructor so the analyzer, which
+  /// resolves the conditional export to this stub, accepts them.
+  ///
+  /// The web class accepts [cacheDirectoryProvider] and
+  /// [metadataDirectoryProvider] but ignores them.
   DefaultCacheManager({
-    Duration stalePeriod = const Duration(days: 7),
-    int maxNrOfCacheObjects = 200,
+    this.stalePeriod = const Duration(days: 7),
+    this.maxNrOfCacheObjects = 200,
     this.maxIdleDuration,
     this.maxCacheSizeInBytes,
     this.cleanupOnInitialize = true,
-    ConnectionParameters? connectionParameters,
+    this.connectionParameters,
+    http.Client Function()? httpClientFactory,
+    CacheDirectoryProvider? cacheDirectoryProvider,
+    CacheDirectoryProvider? metadataDirectoryProvider,
+    List<HttpInterceptor> httpInterceptors = const [],
+    List<CacheInterceptor> cacheInterceptors = const [],
     CleanupStrategy? cleanupStrategy,
   }) {
     throw UnsupportedError(
       'DefaultCacheManager is not supported on this platform.',
     );
   }
+
+  /// Duration before cached files are considered stale.
+  final Duration stalePeriod;
+
+  /// Maximum number of objects in the cache before cleanup.
+  final int maxNrOfCacheObjects;
+
+  /// Optional connection parameters for HTTP timeouts.
+  final ConnectionParameters? connectionParameters;
 
   /// Maximum time an entry may remain unaccessed before cleanup removes it.
   final Duration? maxIdleDuration;

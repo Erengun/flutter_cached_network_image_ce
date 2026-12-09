@@ -12,6 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 
 import '../image_data.dart';
+import '../support/web_cache_manager.dart';
 
 const _url = 'https://example.com/a.png';
 
@@ -340,116 +341,129 @@ void main() {
       } on Object catch (_) {}
     });
 
-    Future<io.File> fetch(DefaultCacheManager manager, String url) async {
+    Future<io.File> fetch(ImageCacheManager manager, String url) async {
       await for (final response in manager.getFileStream(url)) {
         if (response is FileInfo) return response.file;
       }
       throw StateError('No FileInfo in stream');
     }
 
-    DefaultCacheManager managerFor(
-      http.Client client,
-      RetryInterceptor interceptor,
-    ) {
-      final manager = DefaultCacheManager(
-        httpClientFactory: () => client,
-        httpInterceptors: [interceptor],
-      );
-      addTearDown(manager.dispose);
-      return manager;
-    }
-
-    test('recovers from transient failures', () async {
-      var sends = 0;
-      final client = http_testing.MockClient((_) async {
-        sends++;
-        if (sends == 1) throw http.ClientException('offline');
-        if (sends == 2) return http.Response('busy', 503);
-        return http.Response.bytes(kTransparentImage, 200);
-      });
-      final manager = managerFor(
-        client,
-        RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
-      );
-
-      final file = await fetch(manager, 'https://example.com/r1.png');
-
-      expect(sends, 3);
-      expect(await file.readAsBytes(), kTransparentImage);
-    });
-
-    test('sends maxAttempts requests in total, then fails', () async {
-      var sends = 0;
-      final client = http_testing.MockClient((_) async {
-        sends++;
-        throw http.ClientException('offline');
-      });
-      final manager = managerFor(
-        client,
-        RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
-      );
-
-      await expectLater(
-        fetch(manager, 'https://example.com/r2.png'),
-        throwsA(isA<http.ClientException>()),
-      );
-      expect(sends, 3);
-    });
-
-    test('maxConcurrentRetries limits retries in flight across downloads',
-        () async {
-      final sendsByUrl = <String, int>{};
-      var retriesInFlight = 0;
-      var peakRetriesInFlight = 0;
-      final client = http_testing.MockClient((request) async {
-        final url = request.url.toString();
-        final send = sendsByUrl[url] = (sendsByUrl[url] ?? 0) + 1;
-        final isRetry = send > 1;
-        if (isRetry) {
-          retriesInFlight++;
-          if (retriesInFlight > peakRetriesInFlight) {
-            peakRetriesInFlight = retriesInFlight;
-          }
+    for (final (platform, createManager) in <(
+      String,
+      ImageCacheManager Function({
+        required http.Client Function() httpClientFactory,
+        required List<HttpInterceptor> httpInterceptors,
+      })
+    )>[
+      ('IO', DefaultCacheManager.new),
+      ('web', webCacheManagerOnVm),
+    ]) {
+      group(platform, () {
+        ImageCacheManager managerFor(
+          http.Client client,
+          RetryInterceptor interceptor,
+        ) {
+          final manager = createManager(
+            httpClientFactory: () => client,
+            httpInterceptors: [interceptor],
+          );
+          addTearDown(manager.dispose);
+          return manager;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 5));
-        if (isRetry) retriesInFlight--;
-        if (send <= 2) throw http.ClientException('offline');
-        return http.Response.bytes(kTransparentImage, 200);
+
+        test('recovers from transient failures', () async {
+          var sends = 0;
+          final client = http_testing.MockClient((_) async {
+            sends++;
+            if (sends == 1) throw http.ClientException('offline');
+            if (sends == 2) return http.Response('busy', 503);
+            return http.Response.bytes(kTransparentImage, 200);
+          });
+          final manager = managerFor(
+            client,
+            RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
+          );
+
+          final file = await fetch(manager, 'https://example.com/r1.png');
+
+          expect(sends, 3);
+          expect(await file.readAsBytes(), kTransparentImage);
+        });
+
+        test('sends maxAttempts requests in total, then fails', () async {
+          var sends = 0;
+          final client = http_testing.MockClient((_) async {
+            sends++;
+            throw http.ClientException('offline');
+          });
+          final manager = managerFor(
+            client,
+            RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
+          );
+
+          await expectLater(
+            fetch(manager, 'https://example.com/r2.png'),
+            throwsA(isA<http.ClientException>()),
+          );
+          expect(sends, 3);
+        });
+
+        test('maxConcurrentRetries limits retries in flight across downloads',
+            () async {
+          final sendsByUrl = <String, int>{};
+          var retriesInFlight = 0;
+          var peakRetriesInFlight = 0;
+          final client = http_testing.MockClient((request) async {
+            final url = request.url.toString();
+            final send = sendsByUrl[url] = (sendsByUrl[url] ?? 0) + 1;
+            final isRetry = send > 1;
+            if (isRetry) {
+              retriesInFlight++;
+              if (retriesInFlight > peakRetriesInFlight) {
+                peakRetriesInFlight = retriesInFlight;
+              }
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+            if (isRetry) retriesInFlight--;
+            if (send <= 2) throw http.ClientException('offline');
+            return http.Response.bytes(kTransparentImage, 200);
+          });
+          final manager = managerFor(
+            client,
+            RetryInterceptor(
+              retryDelay: const Duration(milliseconds: 1),
+              maxConcurrentRetries: 1,
+            ),
+          );
+
+          final files = await Future.wait([
+            for (var i = 0; i < 5; i++)
+              fetch(manager, 'https://example.com/concurrent$i.png'),
+          ]).timeout(const Duration(seconds: 10));
+
+          expect(files, hasLength(5));
+          expect(sendsByUrl.values, everyElement(3));
+          expect(peakRetriesInFlight, 1);
+        });
+
+        test('does not retry a 404', () async {
+          var sends = 0;
+          final client = http_testing.MockClient((_) async {
+            sends++;
+            return http.Response('missing', 404);
+          });
+          final manager = managerFor(
+            client,
+            RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
+          );
+
+          await expectLater(
+            fetch(manager, 'https://example.com/r3.png'),
+            throwsA(isA<HttpExceptionWithStatus>()),
+          );
+          expect(sends, 1);
+        });
       });
-      final manager = managerFor(
-        client,
-        RetryInterceptor(
-          retryDelay: const Duration(milliseconds: 1),
-          maxConcurrentRetries: 1,
-        ),
-      );
-
-      final files = await Future.wait([
-        for (var i = 0; i < 5; i++)
-          fetch(manager, 'https://example.com/concurrent$i.png'),
-      ]).timeout(const Duration(seconds: 10));
-
-      expect(files, hasLength(5));
-      expect(sendsByUrl.values, everyElement(3));
-      expect(peakRetriesInFlight, 1);
-    });
-
-    test('does not retry a 404', () async {
-      var sends = 0;
-      final client = http_testing.MockClient((_) async {
-        sends++;
-        return http.Response('missing', 404);
-      });
-      final manager = managerFor(
-        client,
-        RetryInterceptor(retryDelay: const Duration(milliseconds: 1)),
-      );
-
-      await expectLater(
-        fetch(manager, 'https://example.com/r3.png'),
-        throwsA(isA<HttpExceptionWithStatus>()),
-      );
-      expect(sends, 1);
-    });
+    }
   });
 }

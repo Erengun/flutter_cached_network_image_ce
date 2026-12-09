@@ -30,9 +30,9 @@ class CacheMissData {
 
 /// Data passed to [CacheInterceptor.onStore].
 ///
-/// Note: [file] is a `dart:io` [File]. This class is only available on
-/// native IO platforms (Android, iOS, macOS, Linux, Windows). It is not
-/// available on web.
+/// [file] holds the downloaded bytes, for inspection only. On web it is an
+/// in-memory file, since there is no file system, and changes to it are not
+/// stored.
 class CacheStoreData {
   const CacheStoreData({
     required this.url,
@@ -102,10 +102,14 @@ class CacheStoreHandler {
 
 /// Abstract interceptor for cache lookup and storage events.
 ///
-/// This interceptor is specific to the IO [DefaultCacheManager] and is
-/// not available on web targets.
+/// Runs on every platform. On web it only runs with
+/// `ImageRenderMethodForWeb.HttpGet`, since `HtmlImage` lets the browser load
+/// the image and bypasses the cache manager.
 ///
 /// Override any hook you need; all default to passing through unchanged.
+///
+/// `getImageFile` with `maxWidth` or `maxHeight` keeps the image under a
+/// separate resized key. A cache hit on that key does not run [onHit].
 ///
 /// Each hook MUST call exactly one of [handler.next], [handler.resolve], or
 /// [handler.reject]. Failing to call any method will permanently stall the

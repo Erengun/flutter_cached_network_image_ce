@@ -441,6 +441,46 @@ void main() {
       });
 
       group('onError retry()', () {
+        test('a 404 refresh keeps an entry stored while it waited to retry',
+            () async {
+          const url = 'https://example.com/retry-404-newer.png';
+          final newer = Uint8List.fromList([..._pngBytes, 0]);
+          var sends = 0;
+          final mockClient = http_testing.MockClient((_) async {
+            sends++;
+            if (sends == 1) throw http.ClientException('offline');
+            return http.Response('Not Found', 404);
+          });
+
+          late ImageCacheManager manager;
+          manager = createManager(
+            httpClientFactory: () => mockClient,
+            httpInterceptors: [
+              _DelayedRetryInterceptor(
+                beforeRetry: () => manager.putFile(url, newer),
+              ),
+            ],
+          );
+          addTearDown(manager.dispose);
+          await manager.putFile(url, _pngBytes,
+              maxAge: const Duration(seconds: -1)); // stale
+
+          // The stream closes once the 404 handling is done.
+          Object? error;
+          final closed = Completer<void>();
+          manager.getFileStream(url).listen(
+                (_) {},
+                onError: (Object e) => error = e,
+                onDone: closed.complete,
+              );
+          await closed.future.timeout(const Duration(seconds: 5));
+
+          expect(error, isA<HttpExceptionWithStatus>());
+          expect(sends, 2);
+          final kept = await manager.getFileFromCache(url);
+          expect(await kept?.file.readAsBytes(), newer);
+        });
+
         test('resends the request and caches the retried response', () async {
           final sent = <http.BaseRequest>[];
           final mockClient = http_testing.MockClient((request) async {

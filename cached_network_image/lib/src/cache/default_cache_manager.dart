@@ -385,6 +385,9 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
         CacheManagerLogLevel.debug,
       );
     }
+    // Identifies the entry a 404 refresh may remove: any store replaces it
+    // with a later validTill.
+    final observedValidTill = cachedFile?.validTill;
     if (cachedFile != null) {
       final isExpired = cachedFile.validTill.isBefore(clock.now());
       final CacheHitOutcome hitOutcome;
@@ -453,7 +456,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
           if (controller.hasListener) {
             controller.addError(e);
           }
-          await removeFile(key);
+          await _removeIfUnchanged(key, observedValidTill!);
         }
       }
     }
@@ -990,6 +993,26 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     final sanitizedKey = _sanitizeBoxKey(key);
     final releaseRemoval = await _cleanup.beginStore(sanitizedKey);
     try {
+      await _deleteEntry(sanitizedKey);
+    } finally {
+      releaseRemoval();
+      _scheduleCapacityCleanup();
+    }
+  }
+
+  /// Removes the entry for [key] unless it was replaced since it was read with
+  /// [validTill], so a newer entry stored during a retry is kept.
+  Future<void> _removeIfUnchanged(String key, DateTime validTill) async {
+    await _ensureInitialized();
+
+    final sanitizedKey = _sanitizeBoxKey(key);
+    final releaseRemoval = await _cleanup.beginStore(sanitizedKey);
+    try {
+      final raw = _cacheBox!.get(sanitizedKey);
+      if (raw == null ||
+          CacheEntryMetadata.fromMap(raw).validTill != validTill) {
+        return;
+      }
       await _deleteEntry(sanitizedKey);
     } finally {
       releaseRemoval();

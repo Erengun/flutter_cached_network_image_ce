@@ -8,6 +8,7 @@
   * A failure while canceling an unread body is logged and no longer replaces the HTTP status error the caller receives.
   * `getImageFile` no longer retries a download when the cache manager was disposed between the call and the download starting.
   * A retry is not sent if the stream was canceled or the cache manager disposed while the failed attempt was being cleaned up.
+  * A 404 while refreshing a stale entry removes that entry only if it is still the one that was read. An entry stored while the download waited to retry is kept.
 * **Fix:** Cache interceptors, on IO and web:
   * A download that `onStore` rejected is no longer cached under the resized key when `getImageFile` gets `maxWidth` or `maxHeight`. It is delivered at its original size instead.
   * An `onMiss` that throws now fails the image stream with its error. Before, the stream never completed.

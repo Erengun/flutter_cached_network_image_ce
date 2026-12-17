@@ -14,6 +14,7 @@ import 'package:http/http.dart' as http;
 
 import 'cache_directory_provider.dart';
 import 'cache_entry_metadata.dart';
+import 'cache_file_name.dart';
 import 'cleanup_coordinator.dart';
 import 'cleanup_strategy.dart';
 import 'interceptors/cache_interceptor.dart';
@@ -557,8 +558,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     final cacheHeaders = response.headers;
     final eTag = cacheHeaders['etag'];
     final fileExtension = _getFileExtensionFromUrl(url);
-    final relativePath =
-        '${key.hashCode.toUnsigned(32).toRadixString(16)}.$fileExtension';
+    final relativePath = cacheFileName(key, fileExtension);
     final metadata = CacheEntryMetadata(
       url: url,
       relativePath: relativePath,
@@ -648,8 +648,7 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
     await _ensureInitialized();
 
     key ??= url;
-    final relativePath =
-        '${key.hashCode.toUnsigned(32).toRadixString(16)}.$fileExtension';
+    final relativePath = cacheFileName(key, fileExtension);
     return _storeFile(
       _sanitizeBoxKey(key),
       CacheEntryMetadata(

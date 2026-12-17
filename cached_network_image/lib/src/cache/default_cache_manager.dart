@@ -19,6 +19,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'cache_directory_provider.dart';
 import 'cache_entry_metadata.dart';
+import 'cache_file_name.dart';
 import 'cleanup_coordinator.dart';
 import 'cleanup_strategy.dart';
 import 'interceptors/cache_interceptor.dart';
@@ -307,10 +308,8 @@ class DefaultCacheManager extends CacheManager with ImageCacheManager {
   }
 
   /// Builds a relative file path from key and extension.
-  String _generateRelativePath(String key, String fileExtension) {
-    final hash = key.hashCode.toUnsigned(32).toRadixString(16);
-    return '$hash.$fileExtension';
-  }
+  String _generateRelativePath(String key, String fileExtension) =>
+      cacheFileName(key, fileExtension);
 
   /// Gets the file extension from a URL.
   String _getFileExtensionFromUrl(String url) {
